@@ -29,7 +29,7 @@ from gws_ssm.agents.sales_comms import SalesCommsDrafterAgent
 from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.infra.firestore import StateStore
-from gws_ssm.models.case import CaseStatus
+from gws_ssm.models.case import CaseStatus, Channel
 from gws_ssm.models.checkpoint import CheckpointType
 from gws_ssm.models.renewal_state import RenewalStage, RenewalState
 from gws_ssm.services.agreement_drafter import AgreementDrafter
@@ -316,18 +316,37 @@ class RenewalOrchestrator:
     # ── Agreement ─────────────────────────────────────────────────────────────
 
     async def _stage_agreement(self, state: RenewalState) -> None:
-        if not state.quote or not state.case.quote_id:
+        if state.open_checkpoints(CheckpointType.AGREEMENT_REVIEW):
+            return  # waiting for the analyst (e.g. for the parties); don't draft again
+
+        # In shadow mode no quote exists in Vector, so there is no quote_id; the drafter's shadow
+        # path doesn't call Vector.
+        if not state.quote or (not state.case.quote_id and not state.shadow_mode):
+            await self._store.save(state)
+            return
+
+        meta = state.case.metadata
+        bill_to, ship_to = meta.get("bill_to") or {}, meta.get("ship_to") or {}
+        signer_id = meta.get("signer_id") or ""
+        custom = bill_to.get("custom_terms") or ship_to.get("custom_terms")
+        if state.case.channel != Channel.RESELLER and not custom and not (bill_to and ship_to and signer_id):
+            # The agreement is created in Vector from these; never create it with empty parties.
+            state.add_checkpoint(
+                CheckpointType.AGREEMENT_REVIEW,
+                "Confirm who the agreement is with (bill-to, ship-to and signer).",
+                key="parties_needed",
+            )
             await self._store.save(state)
             return
 
         result = await self._agreement_drafter.draft(
             case_id=state.case_id,
-            quote_id=state.case.quote_id,
+            quote_id=state.case.quote_id or "",
             domain=state.case.domain,
             channel=state.case.channel,
-            bill_to=state.case.metadata.get("bill_to", {}),
-            ship_to=state.case.metadata.get("ship_to", {}),
-            signer_id=state.case.metadata.get("signer_id", ""),
+            bill_to=bill_to,
+            ship_to=ship_to,
+            signer_id=signer_id,
             term_months=state.quote.term_months,
             shadow_mode=state.shadow_mode,
         )
@@ -337,14 +356,23 @@ class RenewalOrchestrator:
             state.add_checkpoint(
                 CheckpointType.AGREEMENT_REVIEW,
                 "Review and confirm the legal agreement draft with the customer.",
-                payload={"agreement_id": result.get("agreement_id")},
+                key="drafted",
+                payload={
+                    "agreement_id": result.get("agreement_id"),
+                    "cover_note": result.get("cover_note", ""),
+                    "terms": result.get("terms", {}),
+                },
             )
         elif result.get("status") == "escalated_to_dpo":
             state.add_checkpoint(
-                CheckpointType.TASK, "Custom contract terms — escalated to DPO/DSS for clause options."
+                CheckpointType.AGREEMENT_REVIEW,
+                "Custom contract terms — escalated to DPO/DSS for clause options.",
+                key="custom_terms",
             )
         elif result.get("status") == "partner_notified":
-            state.add_checkpoint(CheckpointType.TASK, "Reseller deal — partner has been notified.")
+            state.add_checkpoint(
+                CheckpointType.AGREEMENT_REVIEW, "Reseller deal — partner has been notified.", key="partner_notified"
+            )
 
         state.stage = RenewalStage.CLOSE
         await self._store.save(state)

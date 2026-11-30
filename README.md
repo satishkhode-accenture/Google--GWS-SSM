@@ -21,7 +21,8 @@ a `payload` with the data a screen needs, and, once answered, the analyst's `dec
 | `skyvine_pricing` | The quote stage has no approved SKU pricing yet (also after a quote is sent back) | Built: pricing table with suggestions |
 | `baseline_conflicts` | The reconciliation agent found disagreements between Google Admin, Oreo and Cloud Orders Reporting | Built: conflicts with one-click choices + editable baseline |
 | `pricing_confirm` | The case reached PRICING and pricing hasn't been confirmed with the sales specialist | Built: year-by-year quantities and discounts + who confirmed it and how |
-| `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
+| `agreement_review` | The agreement stage needs the parties, has drafted an agreement, or ended in custom terms / a reseller deal | Built: parties form, draft review, acknowledgements |
+| `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
 
 Resolving a checkpoint records the decision, adds an audit entry, and **re-runs the case**, so the
 orchestrator picks up where it waited. Adding the same checkpoint again while one is open does
@@ -52,6 +53,25 @@ close date) as radio options, plus "Enter manually". A candidate without a legal
 contact ID can't be picked. The choice is saved to `case.metadata["entity_resolution"]`, which the
 orchestrator uses to create the Vector opportunity and the quote builder reads later; the agent is
 not asked again.
+
+**Agreement** — one checkpoint type, four situations (told apart by the checkpoint's `key`):
+
+- `parties_needed`: the agreement is created in Vector from `bill_to`, `ship_to` and `signer_id`
+  in case metadata, which nothing used to fill in, so the stage now asks first and drafts nothing
+  until it has them. The form starts from the legal entity chosen earlier (or from the parties
+  entered before a re-draft); bill-to needs a legal entity ID and billing account ID, ship-to a
+  legal entity ID (with a "same as bill-to" option), and a signer contact ID. A "customer needs
+  custom contract language" box routes the case to DPO/DSS instead of drafting.
+- `drafted`: shows the draft (agreement ID, contract type, term, clause options, parties, and the
+  cover note for the sales specialist, which is now kept) with two outcomes. **Confirm** records who it
+  was confirmed with and how. **Re-draft** (note required) clears the parties, remembers them as the
+  starting point for the next attempt, and sends the case back to the agreement stage. It is refused
+  once the case is booked or provisioned. A draft already created in Vector is not deleted.
+- `custom_terms` / `partner_notified`: a short acknowledgement with an optional note (ticket or chat
+  link).
+
+In shadow mode the agreement stage now runs without a Vector quote ID (the drafter's shadow path
+doesn't call Vector); outside shadow mode a missing quote ID still stops it.
 
 **Pricing confirmation** — a record that the year-by-year pricing was agreed with the sales
 specialist. The screen shows the specialist (from the Vector case), the term, plan, partner margin and
@@ -123,7 +143,7 @@ note), and the drafted approval reason as editable text.
 | `GET /review` | The screen ([`static/review.html`](src/gws_ssm/static/review.html), no build step, no external assets) |
 | `GET /review/queue` | Cases waiting on an analyst, oldest first, with their open checkpoints |
 | `POST /cases/{id}/documents/review` | Body: `doc_id`, `corrections` (`field → value`), `confirmed` (field list), `analyst_email` |
-| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Pricing confirmation: `{"confirmed": true, "confirmed_with": "sales@x.com", "method": "chat", "skus": [{"sku_id", "sku_name", "quantity", "discounts": [one % per year]}], "notes"}`. Baseline conflicts: `{"baseline": {"contract_end": "2026-12-31", "partner_margin": 12, "discounts": {...}, ...}}`. Skyvine pricing: `{"skus": [{"sku_id", "sku_name", "quantity", "list_price", "discount" or "year_discounts"}], "approval_ref"}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
+| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Agreement: `{"bill_to": {...}, "ship_to": {...}, "signer_id": "...", "custom_terms": false}` (parties), `{"action": "confirm", "confirmed": true, "confirmed_with": "...", "method": "..."}` or `{"action": "redraft", "note": "..."}` (draft), `{"acknowledged": true}` (other outcomes). Pricing confirmation: `{"confirmed": true, "confirmed_with": "sales@x.com", "method": "chat", "skus": [{"sku_id", "sku_name", "quantity", "discounts": [one % per year]}], "notes"}`. Baseline conflicts: `{"baseline": {"contract_end": "2026-12-31", "partner_margin": 12, "discounts": {...}, ...}}`. Skyvine pricing: `{"skus": [{"sku_id", "sku_name", "quantity", "list_price", "discount" or "year_discounts"}], "approval_ref"}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
 | `POST /cases/{id}/advance` | Unchanged: bulk-resolves **all** open checkpoints and re-runs (for Cloud Workflows / old clients) |
 
 Code: [`review.py`](src/gws_ssm/review.py). Notes:

@@ -95,7 +95,8 @@ class AgreementDrafter:
             action="agreement_drafted",
             source_ref=agreement_id,
         )
-        return {"status": "drafted", "agreement_id": agreement_id, "cover_note": cover_note}
+        terms = {k: payload[k] for k in ("contract_type", "term_months", "term_reset", "clause_options")}
+        return {"status": "drafted", "agreement_id": agreement_id, "cover_note": cover_note, "terms": terms}
 
     async def _notify_partner(self, case_id: str, domain: str, shadow_mode: bool) -> dict[str, Any]:
         await self._audit.log(

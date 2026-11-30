@@ -382,3 +382,150 @@ async def test_pricing_proceeds_normally_when_there_were_no_conflicts(orch):
     s.resolve_checkpoint(s.open_checkpoints(CheckpointType.PRICING_CONFIRM)[0])
     await o._stage_pricing(s)
     assert s.stage == RenewalStage.QUOTE
+
+
+# ── agreement ────────────────────────────────────────────────────────────────
+
+PARTIES = {
+    "bill_to": {"legal_entity_id": "LE1", "billing_account_id": "BA1"},
+    "ship_to": {"legal_entity_id": "LE1"},
+    "signer_id": "C9",
+}
+DRAFTED = {"status": "drafted", "agreement_id": "AGR-1", "cover_note": "Please review.",
+           "terms": {"contract_type": "standard_renewal", "term_months": 12, "term_reset": False,
+                     "clause_options": []}}
+
+
+class FakeDrafter:
+    def __init__(self, result: dict) -> None:
+        self.result, self.calls = result, []
+
+    async def draft(self, **kw):
+        self.calls.append(kw)
+        return self.result
+
+
+def agreement_state(*, shadow=False, quote_id="Q-1", channel=None) -> RenewalState:
+    from gws_ssm.models.case import Channel
+    from gws_ssm.models.quote import RenewalQuote
+
+    s = state_at(RenewalStage.AGREEMENT)
+    s.shadow_mode = shadow
+    s.quote = RenewalQuote(quote_id=quote_id, opportunity_id="OPP-1", domain="acme.com", term_months=24)
+    s.case.quote_id = quote_id
+    if channel:
+        s.case.channel = Channel(channel)
+    return s
+
+
+def agreement_orch(orch, result=DRAFTED):
+    o = orch()
+    o._agreement_drafter = FakeDrafter(result)
+    return o
+
+
+async def test_agreement_is_never_drafted_with_empty_parties(orch):
+    # Regression: bill_to / ship_to / signer_id were read from metadata nothing ever filled in, so
+    # the agreement was created in Vector with empty parties.
+    o, s = agreement_orch(orch), agreement_state()
+    for _ in range(3):
+        await o._stage_agreement(s)
+
+    assert o._agreement_drafter.calls == []
+    (cp,) = s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)
+    assert cp.key == "parties_needed" and s.stage == RenewalStage.AGREEMENT
+
+
+async def test_once_the_parties_are_given_the_agreement_is_drafted_and_reviewed(orch):
+    from gws_ssm.review import apply_checkpoint_decision
+
+    o, s = agreement_orch(orch), agreement_state()
+    await o._stage_agreement(s)
+    (cp,) = s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)
+    apply_checkpoint_decision(s, cp.id, PARTIES, "a@x.com")
+    await o._stage_agreement(s)
+
+    (call,) = o._agreement_drafter.calls
+    assert call["bill_to"] == PARTIES["bill_to"] and call["ship_to"] == PARTIES["ship_to"]
+    assert call["signer_id"] == "C9" and call["quote_id"] == "Q-1" and call["term_months"] == 24
+    assert s.stage == RenewalStage.CLOSE and s.agreement_draft_id == "AGR-1"
+    (review,) = s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)
+    assert review.key == "drafted"
+    assert review.payload["cover_note"] == "Please review."          # was generated but thrown away
+    assert review.payload["terms"]["contract_type"] == "standard_renewal"
+
+
+async def test_custom_terms_are_escalated_not_drafted_with_parties_prompt_again(orch):
+    from gws_ssm.review import apply_checkpoint_decision
+
+    o = agreement_orch(orch, {"status": "escalated_to_dpo", "domain": "acme.com"})
+    s = agreement_state()
+    await o._stage_agreement(s)
+    apply_checkpoint_decision(s, s.open_checkpoints()[0].id, {**PARTIES, "custom_terms": True}, "a@x.com")
+    await o._stage_agreement(s)
+
+    assert len(o._agreement_drafter.calls) == 1
+    assert [c.key for c in s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)] == ["custom_terms"]
+    assert s.stage == RenewalStage.CLOSE
+
+
+async def test_reseller_deals_need_no_parties(orch):
+    o = agreement_orch(orch, {"status": "partner_notified", "domain": "acme.com"})
+    s = agreement_state(channel="reseller")
+    await o._stage_agreement(s)
+
+    (call,) = o._agreement_drafter.calls
+    assert call["bill_to"] == {} and call["signer_id"] == ""
+    assert [c.key for c in s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)] == ["partner_notified"]
+
+
+async def test_shadow_mode_reaches_the_agreement_stage_without_a_vector_quote(orch):
+    # Regression: the stage returned early whenever case.quote_id was empty, which is always the case
+    # in shadow mode, so the drafter's shadow path was unreachable.
+    o, s = agreement_orch(orch), agreement_state(shadow=True, quote_id=None)
+    s.case.metadata.update(PARTIES)
+    await o._stage_agreement(s)
+
+    (call,) = o._agreement_drafter.calls
+    assert call["quote_id"] == "" and call["shadow_mode"] is True
+    assert s.stage == RenewalStage.CLOSE
+
+
+async def test_outside_shadow_mode_a_missing_quote_id_still_stops_the_stage(orch):
+    o, s = agreement_orch(orch), agreement_state(shadow=False, quote_id=None)
+    s.case.metadata.update(PARTIES)
+    await o._stage_agreement(s)
+
+    assert o._agreement_drafter.calls == [] and s.open_checkpoints() == []
+    assert s.stage == RenewalStage.AGREEMENT
+
+
+async def test_redraft_asks_for_the_parties_again_and_drafts_a_new_agreement(orch):
+    from gws_ssm.review import agreement_context, apply_checkpoint_decision
+
+    o, s = agreement_orch(orch), agreement_state()
+    s.case.metadata.update(PARTIES)
+    await o._stage_agreement(s)
+    (review,) = s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)
+    assert s.stage == RenewalStage.CLOSE
+
+    apply_checkpoint_decision(s, review.id, {"action": "redraft", "note": "Wrong bill-to"}, "a@x.com")
+    await o._stage_agreement(s)                      # back in AGREEMENT: asks, doesn't redraft blindly
+    assert len(o._agreement_drafter.calls) == 1
+    (ask,) = s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW)
+    assert ask.key == "parties_needed"
+    assert agreement_context(s)["prefill"]["bill_to"] == PARTIES["bill_to"]
+
+    apply_checkpoint_decision(s, ask.id, {**PARTIES, "signer_id": "C10"}, "a@x.com")
+    await o._stage_agreement(s)
+    assert len(o._agreement_drafter.calls) == 2
+    assert o._agreement_drafter.calls[1]["signer_id"] == "C10"
+    assert s.stage == RenewalStage.CLOSE
+
+
+async def test_agreement_stage_waits_while_a_review_is_open(orch):
+    o, s = agreement_orch(orch), agreement_state()
+    s.case.metadata.update(PARTIES)
+    s.add_checkpoint(CheckpointType.AGREEMENT_REVIEW, "waiting", key="parties_needed")
+    await o._stage_agreement(s)
+    assert o._agreement_drafter.calls == [] and o._store.saves == 0

@@ -132,6 +132,9 @@
   .yd { display: flex; gap: 6px; }
   input.invalid { border-color: var(--err-text); }
 
+  dl.parties { grid-template-columns: max-content 1fr; }
+  .note-box { padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  .party { margin-top: 4px; }
   .question { white-space: pre-wrap; margin-bottom: 6px; }
   .options { display: grid; gap: 8px; margin: 12px 0; }
   label.option {
@@ -373,8 +376,10 @@
       || (c.type === "quote_review" && it.quote)
       || (c.type === "skyvine_pricing" && it.pricing)
       || (c.type === "baseline_conflicts" && it.baseline)
-      || (c.type === "pricing_confirm" && it.pricing_confirm);
+      || (c.type === "pricing_confirm" && it.pricing_confirm)
+      || (c.type === "agreement_review" && it.agreement);
     const tasks = it.checkpoints.filter((c) => !hasOwnCard(c));
+    for (const cp of it.checkpoints.filter((c) => c.type === "agreement_review" && it.agreement)) host.append(renderAgreement(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "baseline_conflicts" && it.baseline)) host.append(renderBaseline(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "pricing_confirm" && it.pricing_confirm)) host.append(renderPricingConfirm(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "skyvine_pricing" && it.pricing)) host.append(renderSkyvinePricing(it, cp));
@@ -657,6 +662,182 @@
     }
     baseline.discounts = discounts;
     return { errors: [...new Set(errors)], baseline };
+  }
+
+  // ---- agreement ----
+  const PARTY_FIELDS = [
+    ["legal_entity_id", "Legal entity ID"], ["legal_entity_name", "Legal entity name"],
+    ["billing_account_id", "Billing account ID"], ["contact_id", "Contact ID"],
+  ];
+
+  function renderAgreement(it, cp) {
+    const a = it.agreement;
+    if (cp.key === "parties_needed") return renderParties(it, cp, a);
+    if (cp.key === "drafted") return renderDraft(it, cp, a);
+    return renderAck(it, cp, a);
+  }
+
+  function agreementFacts(a) {
+    return el("dl", { class: "summary" }, [
+      kv("Domain", a.domain), kv("Channel", a.channel),
+      kv("Quote", a.quote_id), kv("Term", `${a.term_months} months`),
+      kv("First-year total", a.total_value != null ? num(a.total_value) : null), kv("Agreement", a.agreement_id),
+    ].flat());
+  }
+
+  // Before anything is drafted: who the agreement is with. Vector creates it from these.
+  function renderParties(it, cp, a) {
+    const card = el("div", { class: "card" }, el("h2", { text: "Who is the agreement with?" }));
+    if (a.redraft_note) card.append(el("div", { class: "notice", text: "Re-drafting because: " + a.redraft_note }));
+    card.append(agreementFacts(a));
+    card.append(el("div", { class: "hint", text: "The agreement is created in Vector from these details, and nothing is drafted until you "
+      + "submit them. They start from the legal entity chosen earlier; check each one." }));
+
+    const make = (title, values, required) => {
+      const inputs = {}, box = el("div", { class: "party" }, el("h3", { text: title }));
+      const grid = el("div", { class: "bgrid" });
+      for (const [key, label] of PARTY_FIELDS) {
+        const i = el("input", { type: "text", "aria-label": `${title} ${label}`, autocomplete: "off" });
+        i.value = (values && values[key]) || "";
+        i.addEventListener("input", () => i.classList.remove("invalid"));
+        inputs[key] = i;
+        const star = required.includes(key) ? " *" : "";
+        grid.append(el("label", { class: "brow" }, el("span", { text: label + star }), i));
+      }
+      box.append(grid);
+      return { box, inputs };
+    };
+    const bill = make("Bill-to", a.prefill.bill_to, ["legal_entity_id", "billing_account_id"]);
+    const ship = make("Ship-to", a.prefill.ship_to, ["legal_entity_id"]);
+    const same = el("input", { type: "checkbox" });
+    const syncShip = () => {
+      if (!same.checked) return;
+      for (const [key] of PARTY_FIELDS) ship.inputs[key].value = bill.inputs[key].value;
+    };
+    same.addEventListener("change", () => { for (const i of Object.values(ship.inputs)) i.disabled = same.checked; syncShip(); });
+    for (const i of Object.values(bill.inputs)) i.addEventListener("input", syncShip);
+    card.append(bill.box, el("label", { class: "ack" }, same, " Ship-to is the same as bill-to"), ship.box);
+
+    const signer = el("input", { type: "text", "aria-label": "Signer contact ID", autocomplete: "off" });
+    signer.value = a.prefill.signer_id || "";
+    signer.addEventListener("input", () => signer.classList.remove("invalid"));
+    card.append(el("h3", { text: "Signer" }),
+      el("label", { class: "brow" }, el("span", { text: "Signer contact ID *" }), signer));
+
+    const custom = el("input", { type: "checkbox" });
+    card.append(el("label", { class: "ack" }, custom,
+      " The customer needs custom contract language (this routes to DPO/DSS and no draft is created)"));
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const submit = el("button", { class: "primary", type: "button", text: "Draft the agreement" });
+    custom.addEventListener("change", () => { submit.textContent = custom.checked ? "Send to DPO/DSS" : "Draft the agreement"; });
+    submit.addEventListener("click", () => {
+      syncShip();
+      const errors = [], pick = (p) => Object.fromEntries(PARTY_FIELDS.map(([k]) => [k, p.inputs[k].value.trim()]).filter(([, v]) => v));
+      const need = (p, key, label) => { if (!p.inputs[key].value.trim()) { p.inputs[key].classList.add("invalid"); errors.push(label); } };
+      need(bill, "legal_entity_id", "Bill-to legal entity ID"); need(bill, "billing_account_id", "Bill-to billing account ID");
+      need(ship, "legal_entity_id", "Ship-to legal entity ID");
+      if (!signer.value.trim()) { signer.classList.add("invalid"); errors.push("Signer contact ID"); }
+      msg.textContent = errors.length ? "Required: " + errors.join(", ") : "";
+      if (errors.length) return;
+      resolveCheckpoint(it, cp, { bill_to: pick(bill), ship_to: pick(ship), signer_id: signer.value.trim(), custom_terms: custom.checked }, submit);
+    });
+    card.append(el("div", { class: "actions" }, submit,
+      el("span", { class: "hint", text: it.shadow_mode ? "Shadow mode: nothing is created in Vector." : "This creates the agreement in Vector." })), msg);
+    return card;
+  }
+
+  function partyLines(title, p) {
+    const bits = PARTY_FIELDS.map(([k, label]) => (p && p[k] ? `${label}: ${p[k]}` : null)).filter(Boolean);
+    return [el("dt", { text: title }), el("dd", { text: bits.join(" · ") || "—" })];
+  }
+
+  // After drafting: review what was created, then confirm it with the customer or send it back.
+  function renderDraft(it, cp, a) {
+    const p = cp.payload || {}, terms = p.terms || {};
+    const card = el("div", { class: "card" }, el("h2", { text: "Review the agreement draft" }));
+    card.append(it.shadow_mode
+      ? el("div", { class: "notice", text: "Shadow mode: this draft was not created in Vector." })
+      : el("div", { class: "notice live", text: `Draft ${p.agreement_id || a.agreement_id || ""} was created in Vector.` }));
+    card.append(agreementFacts(a));
+    card.append(el("dl", { class: "summary" }, [
+      kv("Contract type", terms.contract_type), kv("Term reset", terms.term_reset === undefined ? null : (terms.term_reset ? "yes" : "no")),
+      kv("Clause options", (terms.clause_options || []).join(", ") || "none (standard terms)"),
+    ].flat()));
+    card.append(el("dl", { class: "summary parties" }, [
+      partyLines("Bill-to", a.parties.bill_to), partyLines("Ship-to", a.parties.ship_to),
+      [el("dt", { text: "Signer" }), el("dd", { text: a.parties.signer_id || "—" })],
+    ].flat()));
+    if (p.cover_note) {
+      card.append(el("h3", { text: "Cover note for the sales specialist" }), el("div", { class: "question note-box", text: p.cover_note }));
+    }
+
+    card.append(el("h3", { text: "Confirm with the customer" }));
+    const who = el("input", { type: "email", "aria-label": "Confirmed with", placeholder: "email of who you confirmed it with", autocomplete: "off" });
+    who.value = a.sales_specialist_email || "";
+    const method = el("select", { "aria-label": "How it was confirmed" },
+      ["", "chat", "email", "call", "meeting", "other"].map((v) => el("option", { value: v, text: v || "Choose…" })));
+    const notes = el("textarea", { "aria-label": "Notes", rows: "2", placeholder: "Notes (optional)" });
+    card.append(el("div", { class: "bgrid" },
+      el("label", { class: "brow" }, el("span", { text: "Confirmed with *" }), who),
+      el("label", { class: "brow" }, el("span", { text: "How *" }), method)), notes);
+    const ack = el("input", { type: "checkbox" });
+    card.append(el("label", { class: "ack" }, ack, " The sales specialist has gone through this draft with the customer."));
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const confirmBtn = el("button", { class: "primary", type: "button", text: "Confirm the draft" });
+    confirmBtn.addEventListener("click", () => {
+      const errors = [];
+      if (!who.value.trim() || !who.checkValidity()) errors.push("Enter the email of who you confirmed it with");
+      if (!method.value) errors.push("Say how it was confirmed");
+      if (!ack.checked) errors.push("Tick the box to confirm it was gone through with the customer");
+      msg.textContent = errors.join(" · ");
+      if (errors.length) return;
+      resolveCheckpoint(it, cp, { action: "confirm", confirmed: true, confirmed_with: who.value.trim(), method: method.value,
+        notes: notes.value.trim() }, confirmBtn);
+    });
+    const actions = el("div", { class: "actions" }, confirmBtn);
+
+    let note = null;
+    if (a.can_redraft) {
+      note = el("textarea", { "aria-label": "What is wrong with the draft", rows: "2", placeholder: "What is wrong with the draft?" });
+      const noteBox = el("div", { class: "sendback", hidden: true }, note);
+      const redraft = el("button", { type: "button", text: "Something's wrong: re-draft" });
+      const go = el("button", { type: "button", hidden: true, text: "Confirm re-draft" });
+      redraft.addEventListener("click", () => { noteBox.hidden = false; go.hidden = false; redraft.hidden = true; note.focus(); });
+      go.addEventListener("click", () => {
+        msg.textContent = "";
+        if (!note.value.trim()) { msg.textContent = "Say what is wrong with the draft."; return; }
+        resolveCheckpoint(it, cp, { action: "redraft", note: note.value.trim() }, go);
+      });
+      actions.append(redraft, go);
+      card.append(actions, noteBox);
+    } else {
+      card.append(actions);
+    }
+    card.append(msg);
+    if (!a.can_redraft) card.append(el("div", { class: "hint", text: "The case has already been booked, so the agreement can't be re-drafted from here." }));
+    return card;
+  }
+
+  // Outcomes that need no draft review: custom terms sent to DPO/DSS, or a reseller deal.
+  function renderAck(it, cp, a) {
+    const title = cp.key === "custom_terms" ? "Custom terms: DPO/DSS" : cp.key === "partner_notified" ? "Reseller deal" : "Agreement";
+    const card = el("div", { class: "card" }, el("h2", { text: title }), el("div", { text: cp.title }));
+    card.append(agreementFacts(a));
+    card.append(el("div", { class: "hint", text: cp.key === "custom_terms"
+      ? "No agreement was drafted. The clause options have to come from DPO/DSS; record that it's with them."
+      : cp.key === "partner_notified" ? "The partner was notified instead of drafting an agreement. Record that it's been handled." : "" }));
+    const note = el("textarea", { "aria-label": "Notes", rows: "2", placeholder: "Notes, ticket or chat link (optional)" });
+    const ack = el("input", { type: "checkbox" });
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const done = el("button", { class: "primary", type: "button", text: "Mark done" });
+    done.addEventListener("click", () => {
+      if (!ack.checked) { msg.textContent = "Tick the box to confirm this has been dealt with."; return; }
+      resolveCheckpoint(it, cp, { acknowledged: true, note: note.value.trim() }, done);
+    });
+    card.append(note, el("label", { class: "ack" }, ack, " This has been dealt with."), el("div", { class: "actions" }, done), msg);
+    return card;
   }
 
   // ---- Skyvine pricing ----

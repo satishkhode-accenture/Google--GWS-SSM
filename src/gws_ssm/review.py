@@ -319,6 +319,7 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
         "pricing_confirm": (
             pricing_confirm_context(state) if state.open_checkpoints(CheckpointType.PRICING_CONFIRM) else None
         ),
+        "agreement": agreement_context(state) if state.open_checkpoints(CheckpointType.AGREEMENT_REVIEW) else None,
     }
 
 
@@ -643,6 +644,22 @@ def _decide_baseline(state: RenewalState, cp: Checkpoint, decision: dict[str, An
 CONFIRM_METHODS = ("chat", "email", "call", "meeting", "other")
 
 
+def _confirmed_by(decision: dict[str, Any], ack_message: str, who_message: str) -> tuple[str, str, str]:
+    """Shared check for 'I confirmed this with <person> by <method>': returns (who, method, notes)."""
+    if decision.get("confirmed") is not True:
+        raise ValueError(ack_message)
+    who = _text(decision.get("confirmed_with"))
+    if not who or not _EMAIL_RE.match(who):
+        raise ValueError(who_message)
+    method = _text(decision.get("method"))
+    if method not in CONFIRM_METHODS:
+        raise ValueError(f"Say how it was confirmed: {', '.join(CONFIRM_METHODS)}")
+    notes = _text(decision.get("notes"))
+    if len(notes) > 2000:
+        raise ValueError("Notes are too long (2000 characters at most)")
+    return who, method, notes
+
+
 def _decide_pricing_confirm(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
     """Record that year-by-year pricing was confirmed with the sales specialist, and what it was.
 
@@ -651,17 +668,10 @@ def _decide_pricing_confirm(state: RenewalState, cp: Checkpoint, decision: dict[
     "notes"?}``. The result is kept in ``case.metadata["confirmed_pricing"]`` and offered as
     starting rows on the Skyvine pricing screen. It does not itself change what is sent to Vector.
     """
-    if decision.get("confirmed") is not True:
-        raise ValueError("Confirm that you checked these figures with the sales specialist")
-    who = _text(decision.get("confirmed_with"))
-    if not who or not _EMAIL_RE.match(who):
-        raise ValueError("Enter the sales specialist's email address")
-    method = _text(decision.get("method"))
-    if method not in CONFIRM_METHODS:
-        raise ValueError(f"Say how it was confirmed: {', '.join(CONFIRM_METHODS)}")
-    notes = _text(decision.get("notes"))
-    if len(notes) > 2000:
-        raise ValueError("Notes are too long (2000 characters at most)")
+    who, method, notes = _confirmed_by(
+        decision, "Confirm that you checked these figures with the sales specialist",
+        "Enter the sales specialist's email address",
+    )
 
     rows = decision.get("skus")
     if not isinstance(rows, list) or not rows:
@@ -699,7 +709,115 @@ def _decide_pricing_confirm(state: RenewalState, cp: Checkpoint, decision: dict[
     return record
 
 
+PARTY_FIELDS = ("legal_entity_id", "legal_entity_name", "billing_account_id", "contact_id")
+_NEEDS_REDRAFT_STAGES = (RenewalStage.AGREEMENT, RenewalStage.CLOSE)
+
+
+def agreement_context(state: RenewalState) -> dict[str, Any]:
+    """What the analyst needs to supply the agreement parties and to review the draft."""
+    meta = state.case.metadata
+    entity = meta.get("entity_resolution") or {}
+    previous = meta.get("agreement_previous_parties") or {}
+    from_entity = {k: entity[k] for k in PARTY_FIELDS if entity.get(k)}
+    q = state.quote
+    redraft_note = next(
+        (c.decision["note"] for c in reversed(state.checkpoints)
+         if c.type == CheckpointType.AGREEMENT_REVIEW and c.decision and c.decision.get("action") == "redraft"),
+        None,
+    )
+    return {
+        "domain": state.case.domain,
+        "channel": str(state.case.channel),
+        "sales_specialist_email": state.case.sales_specialist_email,
+        "quote_id": state.case.quote_id,
+        "agreement_id": state.agreement_draft_id,
+        "term_months": q.term_months if q else (state.prior_contract.term_months if state.prior_contract else 12),
+        "total_value": q.total_value if q else None,
+        "parties": {
+            "bill_to": meta.get("bill_to") or {},
+            "ship_to": meta.get("ship_to") or {},
+            "signer_id": meta.get("signer_id") or "",
+        },
+        # Starting values: what was entered before a re-draft, else the entity chosen earlier.
+        "prefill": {
+            "bill_to": previous.get("bill_to") or from_entity,
+            "ship_to": previous.get("ship_to") or from_entity,
+            "signer_id": previous.get("signer_id") or entity.get("contact_id") or "",
+        },
+        "redraft_note": redraft_note,
+        "can_redraft": state.stage in _NEEDS_REDRAFT_STAGES and state.booking_order_id is None and not state.provisioning_ok,
+    }
+
+
+def _party(raw: Any, label: str, required: tuple[str, ...]) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} is required")
+    out = {k: v for k in PARTY_FIELDS if (v := _clean(raw.get(k)))}
+    missing = [k for k in required if k not in out]
+    if missing:
+        raise ValueError(f"{label}: {', '.join(missing)} required")
+    return out
+
+
+def _decide_agreement(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Answer an agreement checkpoint; what is asked depends on its ``key``.
+
+    ``parties_needed`` (nothing is drafted until this is answered): ``{"bill_to", "ship_to",
+    "signer_id", "custom_terms"?}``. ``drafted``: ``{"action": "confirm", ...confirmation}`` once the
+    draft was confirmed with the customer through sales, or ``{"action": "redraft", "note"}`` to
+    collect the parties again and draft a new agreement. ``custom_terms`` / ``partner_notified``:
+    ``{"acknowledged": true}``.
+    """
+    meta = state.case.metadata
+
+    if cp.key == "parties_needed":
+        bill_to = _party(decision.get("bill_to"), "Bill-to", ("legal_entity_id", "billing_account_id"))
+        ship_to = _party(decision.get("ship_to"), "Ship-to", ("legal_entity_id",))
+        signer = _clean(decision.get("signer_id"))
+        if not signer:
+            raise ValueError("Signer is required")
+        custom = decision.get("custom_terms") is True
+        if custom:
+            bill_to["custom_terms"] = True  # the drafter routes these to DPO/DSS instead of drafting
+        meta["bill_to"], meta["ship_to"], meta["signer_id"] = bill_to, ship_to, signer
+        meta.pop("agreement_previous_parties", None)
+        return {"bill_to": bill_to, "ship_to": ship_to, "signer_id": signer, "custom_terms": custom}
+
+    if cp.key == "drafted":
+        action = decision.get("action")
+        if action == "confirm":
+            who, method, notes = _confirmed_by(
+                decision, "Confirm that the draft was checked with the customer through sales",
+                "Enter the email of the person you confirmed it with",
+            )
+            record = {"agreement_id": state.agreement_draft_id, "confirmed_with": who, "method": method, "notes": notes}
+            meta["agreement_confirmation"] = record
+            return {"action": "confirm", **record}
+        if action == "redraft":
+            note = _text(decision.get("note"))
+            if not note:
+                raise ValueError("Say what is wrong with the draft")
+            if not (state.stage in _NEEDS_REDRAFT_STAGES and state.booking_order_id is None and not state.provisioning_ok):
+                raise ValueError("The case has already moved past drafting, so the agreement can't be re-drafted here")
+            meta["agreement_previous_parties"] = {
+                "bill_to": meta.get("bill_to") or {}, "ship_to": meta.get("ship_to") or {},
+                "signer_id": meta.get("signer_id") or "",
+            }
+            for k in ("bill_to", "ship_to", "signer_id"):
+                meta.pop(k, None)
+            state.agreement_draft_id = None
+            state.stage = RenewalStage.AGREEMENT
+            return {"action": "redraft", "note": note}
+        raise ValueError("action must be 'confirm' or 'redraft'")
+
+    # custom_terms, partner_notified, and checkpoints raised before keys existed: just acknowledge.
+    if decision.get("acknowledged") is not True:
+        raise ValueError("Tick the box to confirm this has been dealt with")
+    return {"acknowledged": True, "note": _text(decision.get("note"))[:2000]}
+
+
 _DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
+    CheckpointType.AGREEMENT_REVIEW: _decide_agreement,
     CheckpointType.PRICING_CONFIRM: _decide_pricing_confirm,
     CheckpointType.BASELINE_CONFLICTS: _decide_baseline,
     CheckpointType.ENTITY_CHOICE: _decide_entity,
