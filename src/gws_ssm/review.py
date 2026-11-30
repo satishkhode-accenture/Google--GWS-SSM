@@ -320,6 +320,7 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
             pricing_confirm_context(state) if state.open_checkpoints(CheckpointType.PRICING_CONFIRM) else None
         ),
         "agreement": agreement_context(state) if state.open_checkpoints(CheckpointType.AGREEMENT_REVIEW) else None,
+        "close_out": close_out_context(state) if state.open_checkpoints(CheckpointType.CLOSE_OUT) else None,
     }
 
 
@@ -816,7 +817,73 @@ def _decide_agreement(state: RenewalState, cp: Checkpoint, decision: dict[str, A
     return {"acknowledged": True, "note": _text(decision.get("note"))[:2000]}
 
 
+POST_METHODS = ("chat", "manual", "none")
+
+
+def close_out_context(state: RenewalState) -> dict[str, Any]:
+    """What the analyst needs to finish a provisioned case: the draft update and the case's key IDs."""
+    cp = next(iter(state.open_checkpoints(CheckpointType.CLOSE_OUT)), None)
+    q = state.quote
+    return {
+        "domain": state.case.domain,
+        "customer_name": state.case.customer_name,
+        "opportunity_id": state.case.opportunity_id,
+        "quote_id": state.case.quote_id,
+        "agreement_id": state.agreement_draft_id,
+        "order_id": state.booking_order_id,
+        "skyvine_request_id": state.case.skyvine_request_id,
+        "provisioning_ok": bool(state.provisioning_ok),
+        "term_months": q.term_months if q else None,
+        "total_value": q.total_value if q else None,
+        "has_chat_space": bool(state.case.chat_space_id),
+        "draft_message": (cp.payload.get("draft_message") if cp else "") or "",
+    }
+
+
+def _decide_close_out(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Finish the case: record how the close-out update was handled and that Vector is closed.
+
+    ``{"post_method": "chat" | "manual" | "none", "message"?, "vector_case_closed": true, "notes"?}``.
+    ``chat`` posts ``message`` to the case's Chat space (the endpoint sends it, outside shadow mode);
+    ``manual`` means the analyst posted it themselves; ``none`` needs a note saying why. There is no
+    API to close a Vector case, so the analyst closes it there and ticks the box. The case then
+    becomes DONE / CLOSED.
+    """
+    method = _text(decision.get("post_method"))
+    if method not in POST_METHODS:
+        raise ValueError(f"Say how the close-out update was handled: {', '.join(POST_METHODS)}")
+    message = _text(decision.get("message"))
+    notes = _text(decision.get("notes"))
+    if len(message) > 4000:
+        raise ValueError("The message is too long (4000 characters at most)")
+    if len(notes) > 2000:
+        raise ValueError("Notes are too long (2000 characters at most)")
+    if method == "chat":
+        if not message:
+            raise ValueError("Enter the message to post")
+        if "[MISSING]" in message:
+            raise ValueError("Replace the [MISSING] placeholders in the message first")
+        if not state.case.chat_space_id:
+            raise ValueError("This case has no Chat space to post to")
+    if method == "none" and not notes:
+        raise ValueError("Say why no close-out update was needed")
+    if decision.get("vector_case_closed") is not True:
+        raise ValueError("Close the case in Vector first, then tick the box")
+
+    state.stage = RenewalStage.DONE
+    state.case.status = CaseStatus.CLOSED
+    return {
+        "post_method": method,
+        "message": message if method == "chat" else "",
+        "will_post": method == "chat" and not state.shadow_mode,
+        "posted": False,
+        "vector_case_closed": True,
+        "notes": notes,
+    }
+
+
 _DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
+    CheckpointType.CLOSE_OUT: _decide_close_out,
     CheckpointType.AGREEMENT_REVIEW: _decide_agreement,
     CheckpointType.PRICING_CONFIRM: _decide_pricing_confirm,
     CheckpointType.BASELINE_CONFLICTS: _decide_baseline,
@@ -867,11 +934,13 @@ def build_router(
     store: _Store,
     run_case: Callable[[str], Awaitable[None]] | None = None,
     submit_quote: Callable[[str, str], Awaitable[Any]] | None = None,
+    post_update: Callable[[str, str], Awaitable[Any]] | None = None,
 ) -> APIRouter:
     """``run_case`` is called in the background after a decision so the case moves on.
 
-    ``submit_quote(quote_id, approval_reason)`` submits an approved quote to Vector. It is only
-    called outside shadow mode, before anything is saved, so a failure leaves the case untouched.
+    ``submit_quote(quote_id, approval_reason)`` submits an approved quote to Vector, and
+    ``post_update(chat_space_id, text)`` posts the close-out update to the case's Chat space. Each is
+    only called outside shadow mode, before anything is saved, so a failure leaves the case untouched.
     """
     router = APIRouter()
 
@@ -935,6 +1004,23 @@ def build_router(
             state.add_audit(
                 "analyst", "quote_submitted", source_ref=state.case.quote_id, by=payload.analyst_email
             )
+
+        if decision.get("will_post"):
+            if post_update is None:
+                raise HTTPException(status_code=503, detail="Posting to Google Chat is not configured")
+            try:
+                await post_update(state.case.chat_space_id or "", decision.get("message", ""))
+            except Exception as e:  # nothing has been saved yet, so the case is unchanged
+                logger.exception("Posting the close-out update failed for case %s", case_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Could not post to Google Chat ({type(e).__name__}). Nothing was changed.",
+                ) from e
+            decision["posted"] = True
+            state.add_audit("analyst", "close_out_posted", source_ref=cp.id, by=payload.analyst_email)
+
+        if cp.type == CheckpointType.CLOSE_OUT:
+            state.add_audit("analyst", "case_closed", source_ref=state.case_id, by=payload.analyst_email)
 
         await store.save(state)
         if run_case:

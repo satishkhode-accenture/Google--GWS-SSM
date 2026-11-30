@@ -377,8 +377,10 @@
       || (c.type === "skyvine_pricing" && it.pricing)
       || (c.type === "baseline_conflicts" && it.baseline)
       || (c.type === "pricing_confirm" && it.pricing_confirm)
-      || (c.type === "agreement_review" && it.agreement);
+      || (c.type === "agreement_review" && it.agreement)
+      || (c.type === "close_out" && it.close_out);
     const tasks = it.checkpoints.filter((c) => !hasOwnCard(c));
+    for (const cp of it.checkpoints.filter((c) => c.type === "close_out" && it.close_out)) host.append(renderCloseOut(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "agreement_review" && it.agreement)) host.append(renderAgreement(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "baseline_conflicts" && it.baseline)) host.append(renderBaseline(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "pricing_confirm" && it.pricing_confirm)) host.append(renderPricingConfirm(it, cp));
@@ -662,6 +664,82 @@
     }
     baseline.discounts = discounts;
     return { errors: [...new Set(errors)], baseline };
+  }
+
+  // ---- close-out ----
+  function renderCloseOut(it, cp) {
+    const c = it.close_out;
+    const card = el("div", { class: "card" }, el("h2", { text: "Close out the case" }));
+    card.append(c.has_chat_space
+      ? (it.shadow_mode
+        ? el("div", { class: "notice", text: "Shadow mode: choosing \"Post to the Chat space\" records it but sends nothing." })
+        : el("div", { class: "notice live", text: "Choosing \"Post to the Chat space\" sends the message to the case's Google Chat space." }))
+      : el("div", { class: "notice", text: "This case has no Google Chat space, so you'll need to send the update yourself." }));
+
+    card.append(el("dl", { class: "summary" }, [
+      kv("Customer", c.customer_name), kv("Domain", c.domain),
+      kv("Opportunity", c.opportunity_id), kv("Quote", c.quote_id),
+      kv("Agreement", c.agreement_id), kv("Booking order", c.order_id),
+      kv("Skyvine request", c.skyvine_request_id), kv("Provisioning", c.provisioning_ok ? "complete" : "not confirmed"),
+      kv("Term", c.term_months ? c.term_months + " months" : null), kv("First-year total", c.total_value != null ? num(c.total_value) : null),
+    ].flat()));
+
+    // 1. the update to sales
+    card.append(el("h3", { text: "1. Update to the sales specialist" }));
+    const group = "post-" + cp.id;
+    const choices = [
+      ["chat", "Post to the Chat space", !c.has_chat_space],
+      ["manual", "I've posted it myself", false],
+      ["none", "No update needed", false],
+    ];
+    let method = c.has_chat_space ? "chat" : "manual";
+    const message = el("textarea", { "aria-label": "Close-out message", rows: "6" });
+    message.value = c.draft_message || "";
+    const warn = el("div", { class: "hint err", role: "alert" });
+    const syncWarn = () => { warn.textContent = message.value.includes("[MISSING]") ? "Replace the [MISSING] placeholders before posting." : ""; };
+    message.addEventListener("input", () => { syncWarn(); msg.textContent = ""; });
+    const messageBox = el("div", {}, el("div", { class: "hint", text: "Drafted for you; edit it before it is posted." }), message, warn);
+    const options = el("div", { class: "options", role: "radiogroup", "aria-label": "Close-out update" });
+    const syncMsg = () => { messageBox.hidden = method !== "chat"; };
+    for (const [value, label, disabled] of choices) {
+      const radio = el("input", { type: "radio", name: group, value, checked: value === method, disabled });
+      radio.addEventListener("change", () => { method = value; syncMsg(); syncBtn(); });
+      options.append(el("label", { class: "option" + (disabled ? " disabled" : "") }, radio, el("div", { class: "opt-body" }, el("div", { class: "opt-title", text: label }))));
+    }
+    card.append(options, messageBox);
+    const notes = el("textarea", { "aria-label": "Notes", rows: "2", placeholder: "Notes (required if no update was needed)" });
+    card.append(notes);
+
+    // 2. closing the case in Vector (no API: the analyst does it there)
+    card.append(el("h3", { text: "2. Close the case in Vector" }));
+    const link = it.vector_case_url && safeUrl(it.vector_case_url);
+    if (link) card.append(el("div", { class: "actions" }, el("a", { href: link, target: "_blank", rel: "noopener noreferrer", text: "Open the Vector case ↗" })));
+    card.append(el("div", { class: "hint", text: "Closing the case in Vector can't be done from here." }));
+    const closed = el("input", { type: "checkbox" });
+    card.append(el("label", { class: "ack" }, closed, " I've closed the case in Vector."));
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const finish = el("button", { class: "primary", type: "button" });
+    const syncBtn = () => {
+      finish.textContent = method === "chat" && !it.shadow_mode ? "Post & close the case" : "Close the case";
+    };
+    syncMsg(); syncBtn(); syncWarn();
+    finish.addEventListener("click", () => {
+      msg.textContent = "";
+      const text = message.value.trim();
+      const errors = [];
+      if (method === "chat" && !text) errors.push("Enter the message to post");
+      if (method === "chat" && text.includes("[MISSING]")) errors.push("Replace the [MISSING] placeholders first");
+      if (method === "none" && !notes.value.trim()) errors.push("Say why no update was needed");
+      if (!closed.checked) errors.push("Close the case in Vector, then tick the box");
+      msg.textContent = errors.join(" · ");
+      if (errors.length) return;
+      if (method === "chat" && !it.shadow_mode && !confirm("Post this message to the case's Chat space and close the case?")) return;
+      resolveCheckpoint(it, cp, { post_method: method, message: method === "chat" ? text : "", vector_case_closed: true,
+        notes: notes.value.trim() }, finish);
+    });
+    card.append(el("div", { class: "actions" }, finish), msg);
+    return card;
   }
 
   // ---- agreement ----

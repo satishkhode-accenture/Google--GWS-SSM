@@ -29,7 +29,7 @@ from gws_ssm.agents.sales_comms import SalesCommsDrafterAgent
 from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.infra.firestore import StateStore
-from gws_ssm.models.case import CaseStatus, Channel
+from gws_ssm.models.case import Channel
 from gws_ssm.models.checkpoint import CheckpointType
 from gws_ssm.models.renewal_state import RenewalStage, RenewalState
 from gws_ssm.services.agreement_drafter import AgreementDrafter
@@ -380,6 +380,9 @@ class RenewalOrchestrator:
     # ── Close ─────────────────────────────────────────────────────────────────
 
     async def _stage_close(self, state: RenewalState) -> None:
+        if state.open_checkpoints(CheckpointType.CLOSE_OUT):
+            return  # provisioned; waiting for the analyst to post the update and close the Vector case
+
         if state.case.quote_id and state.booking_order_id is None:
             monitor_result = await self._booking_monitor.check_booking(
                 case_id=state.case_id,
@@ -387,6 +390,7 @@ class RenewalOrchestrator:
             )
             if monitor_result.get("provisioning_ok"):
                 state.provisioning_ok = True
+                state.booking_order_id = monitor_result.get("order_id")
                 await self._notify(state, "provisioned")
 
                 close_msg = await self._sales_comms.draft_milestone_update(
@@ -404,10 +408,9 @@ class RenewalOrchestrator:
                     "Post close-out update and close the Vector case.",
                     payload={"draft_message": close_msg},
                 )
-
-                state.stage = RenewalStage.DONE
-                state.case.status = CaseStatus.CLOSED
-                state.add_audit("orchestrator", "case_closed")
+                state.add_audit("orchestrator", "provisioning_confirmed", order_id=state.booking_order_id)
+                # The case is not done yet: it stays in CLOSE (and in the review queue) until the
+                # analyst finishes; resolving the close-out checkpoint marks it DONE / CLOSED.
 
         await self._store.save(state)
 

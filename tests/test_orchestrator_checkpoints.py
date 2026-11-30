@@ -529,3 +529,76 @@ async def test_agreement_stage_waits_while_a_review_is_open(orch):
     s.add_checkpoint(CheckpointType.AGREEMENT_REVIEW, "waiting", key="parties_needed")
     await o._stage_agreement(s)
     assert o._agreement_drafter.calls == [] and o._store.saves == 0
+
+
+# ── close ────────────────────────────────────────────────────────────────────
+
+def close_orch(orch, monitor_result: dict):
+    o = orch()
+    o._booking_monitor = SimpleNamespace(check_booking=Counter(monitor_result))
+    o._sales_comms = SimpleNamespace(draft_milestone_update=Counter("Provisioning complete: 500 licences live."))
+    return o
+
+
+def close_state() -> RenewalState:
+    s = state_at(RenewalStage.CLOSE)
+    s.case.quote_id = "Q-1"
+    s.case.opportunity_id = "OPP-1"
+    return s
+
+
+PROVISIONED = {"provisioning_ok": True, "order_id": "ORD-7", "booking_status": "booked"}
+
+
+async def test_provisioned_case_waits_in_close_instead_of_being_marked_done(orch):
+    # Regression: the case went straight to DONE / CLOSED while the task was raised. The review queue
+    # skips DONE cases, so the analyst never saw the task, and the case was "closed" before anyone closed it.
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    await o._stage_close(s)
+
+    assert s.stage == RenewalStage.CLOSE
+    assert s.case.status.value != "closed"
+    assert s.provisioning_ok is True and s.booking_order_id == "ORD-7"   # the order ID was never saved
+    (cp,) = s.open_checkpoints(CheckpointType.CLOSE_OUT)
+    assert cp.payload == {"draft_message": "Provisioning complete: 500 licences live."}
+    assert any(a.action == "provisioning_confirmed" for a in s.audit_trail)
+
+
+async def test_rerunning_while_waiting_does_not_poll_booking_again_or_duplicate(orch):
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    for _ in range(3):
+        await o._stage_close(s)
+    assert o._booking_monitor.check_booking.calls == 1
+    assert len(s.open_checkpoints(CheckpointType.CLOSE_OUT)) == 1
+
+
+async def test_not_yet_provisioned_keeps_polling_and_raises_nothing(orch):
+    o, s = close_orch(orch, {"provisioning_ok": False, "booking_status": "pending"}), close_state()
+    await o._stage_close(s)
+    await o._stage_close(s)
+
+    assert o._booking_monitor.check_booking.calls == 2
+    assert s.open_checkpoints() == [] and s.stage == RenewalStage.CLOSE and s.booking_order_id is None
+
+
+async def test_closing_out_finishes_the_case_and_stops_all_further_monitoring(orch):
+    from gws_ssm.review import apply_checkpoint_decision
+
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    s.case.chat_space_id = "spaces/AAA"
+    await o._stage_close(s)
+    (cp,) = s.open_checkpoints(CheckpointType.CLOSE_OUT)
+
+    apply_checkpoint_decision(
+        s, cp.id, {"post_method": "manual", "vector_case_closed": True}, "a@x.com")
+    assert s.stage == RenewalStage.DONE
+
+    await o._stage_close(s)                          # a late re-run changes nothing
+    assert o._booking_monitor.check_booking.calls == 1 and s.open_checkpoints() == []
+
+
+async def test_shadow_case_without_a_vector_quote_is_not_polled(orch):
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    s.shadow_mode, s.case.quote_id = True, None
+    await o._stage_close(s)
+    assert o._booking_monitor.check_booking.calls == 0 and s.open_checkpoints() == []
