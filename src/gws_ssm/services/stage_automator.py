@@ -13,6 +13,8 @@ import logging
 from datetime import date
 from typing import Any
 
+from dateutil.relativedelta import relativedelta
+
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.models.renewal_state import RenewalState
@@ -30,7 +32,7 @@ def _build_opportunity_payload(state: RenewalState, entity_resolution: dict[str,
         "stage": "0",
         "domain": case.domain,
         "currency": "USD",
-        "close_date": date.today().replace(month=date.today().month + 2).isoformat(),
+        "close_date": (date.today() + relativedelta(months=2)).isoformat(),
         "channel": case.channel.value,
         "account_id": entity_resolution.get("billing_account_id"),
         "legal_entity_id": entity_resolution.get("legal_entity_id"),
@@ -46,7 +48,7 @@ def _build_opportunity_payload(state: RenewalState, entity_resolution: dict[str,
     }
 
     if baseline:
-        payload["term_months"] = _term_from_dates(baseline.contract_start, baseline.contract_end)
+        payload["term_months"] = baseline.term_months  # same rule as the quote, so Vector agrees
 
     return payload
 
@@ -58,13 +60,6 @@ def _build_products(baseline: Any) -> list[dict[str, Any]]:
         {"sku_id": sku, "discount": pct}
         for sku, pct in baseline.discounts.items()
     ]
-
-
-def _term_from_dates(start: Any, end: Any) -> int:
-    if not start or not end:
-        return 12
-    delta = (end.year - start.year) * 12 + (end.month - start.month)
-    return max(delta, 1)
 
 
 class StageAutomator:

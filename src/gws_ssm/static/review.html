@@ -115,6 +115,14 @@
   .sendback { margin-top: 10px; }
   @media (max-width: 800px) { dl.summary { grid-template-columns: max-content 1fr; } }
 
+  .bgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px; }
+  .brow { display: grid; gap: 3px; }
+  .brow > span { color: var(--muted); font-size: 12px; }
+  .brow.disputed input, .brow.disputed select { border-color: var(--err-text); }
+  select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); width: 100%; }
+  .disc { display: grid; gap: 6px; max-width: 420px; }
+  .disc-row { display: grid; grid-template-columns: 1fr 100px auto; gap: 6px; }
+  @media (max-width: 800px) { .bgrid { grid-template-columns: 1fr; } }
   table.pricing { width: 100%; border-collapse: collapse; min-width: 720px; }
   table.pricing th { text-align: left; font-size: 12px; color: var(--muted); padding: 4px 6px; font-weight: 600; }
   table.pricing td { padding: 6px; border-top: 1px solid var(--line); vertical-align: top; }
@@ -363,8 +371,10 @@
     // One card per open checkpoint. Types with a dedicated screen get it; the rest are plain tasks.
     const hasOwnCard = (c) => c.type === "entity_choice"
       || (c.type === "quote_review" && it.quote)
-      || (c.type === "skyvine_pricing" && it.pricing);
+      || (c.type === "skyvine_pricing" && it.pricing)
+      || (c.type === "baseline_conflicts" && it.baseline);
     const tasks = it.checkpoints.filter((c) => !hasOwnCard(c));
+    for (const cp of it.checkpoints.filter((c) => c.type === "baseline_conflicts" && it.baseline)) host.append(renderBaseline(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "skyvine_pricing" && it.pricing)) host.append(renderSkyvinePricing(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "entity_choice")) host.append(renderEntityChoice(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "quote_review" && it.quote)) host.append(renderQuoteReview(it, cp));
@@ -472,6 +482,179 @@
     card.append(el("div", { class: "actions" }, btn,
       el("span", { class: "hint", text: "The case resumes automatically and creates the Vector opportunity with this entity." })), msg);
     return card;
+  }
+
+  // ---- baseline conflicts ----
+  const BASELINE_INPUTS = [
+    ["subscription_id", "Subscription ID", "text"], ["plan", "Plan", "text"],
+    ["channel", "Channel", "channel"], ["billing_frequency", "Billing frequency", "text"],
+    ["contract_start", "Contract start", "date"], ["contract_end", "Contract end", "date"],
+    ["billing_id", "Billing ID", "text"], ["partner_margin", "Partner margin (%)", "text"],
+    ["off_domain_email", "Off-domain email", "text"],
+  ];
+  const DATE_RE = /\d{4}-\d{2}-\d{2}/;
+
+  // Same rule as the server (PriorContractData.term_months): the end date is the term's last day.
+  function termMonths(start, end) {
+    if (!DATE_RE.test(start) || !DATE_RE.test(end)) return 12;
+    const [sy, sm] = start.split("-").map(Number);
+    const dayAfter = new Date(end + "T00:00:00Z");
+    dayAfter.setUTCDate(dayAfter.getUTCDate() + 1);
+    const months = (dayAfter.getUTCFullYear() - sy) * 12 + (dayAfter.getUTCMonth() + 1) - sm;
+    return Math.max(months, 12);
+  }
+
+  function renderBaseline(it, cp) {
+    const b = it.baseline, f = b.fields;
+    const card = el("div", { class: "card" }, el("h2", { text: "Confirm the renewal baseline" }));
+    card.append(el("div", { class: "hint", text: `Built from ${b.sources.join(", ") || "the source systems"}. `
+      + "Nothing is built on it until you confirm it. Change anything that is wrong, then confirm." }));
+
+    const inputs = {};
+    const disputed = new Set(b.conflicts.map((c) => c.field).filter(Boolean));
+    const termEl = el("strong");
+    const syncTerm = () => {
+      termEl.textContent = `${termMonths(inputs.contract_start.value, inputs.contract_end.value)} months`;
+    };
+
+    // Conflicts, with a one-click choice when the agent's wording could be read.
+    if (b.conflicts.length) {
+      card.append(el("h3", { text: `Conflicts between sources (${b.conflicts.length})` }));
+      const list = el("ul", { class: "issues" });
+      for (const c of b.conflicts) {
+        const li = el("li", {}, el("div", { text: c.text }));
+        const status = el("span", { class: "hint" });
+        if (c.field && c.options.length && c.field !== "discounts") {
+          const row = el("div", { class: "actions" });
+          for (const o of c.options) {
+            const pick = el("button", { type: "button", text: `Use ${o.value} (${o.source})` });
+            pick.addEventListener("click", () => {
+              if (applyOption(inputs[c.field], c.field, o.value)) {
+                status.textContent = `Using ${o.value} for ${c.field}.`;
+                syncTerm();
+              } else {
+                status.textContent = "Couldn't read that value; enter it below.";
+              }
+            });
+            row.append(pick);
+          }
+          row.append(status);
+          li.append(row);
+        } else if (c.field) {
+          li.append(el("div", { class: "hint", text: `Edit ${c.field} below.` }));
+        } else {
+          li.append(el("div", { class: "hint", text: "Couldn't tell which field this is about; check the values below." }));
+        }
+        list.append(li);
+      }
+      card.append(list);
+    } else {
+      card.append(el("div", { class: "hint", text: "No conflicts were recorded; confirm to move on." }));
+    }
+
+    // Editable baseline fields.
+    card.append(el("h3", { text: "Baseline" }));
+    const grid = el("div", { class: "bgrid" });
+    for (const [key, label, kind] of BASELINE_INPUTS) {
+      let input;
+      if (kind === "channel") {
+        input = el("select", { "aria-label": label },
+          ["", "direct", "reseller", "distributor"].map((v) => el("option", { value: v, text: v || "—" })));
+        input.value = f.channel || "";
+      } else {
+        input = el("input", { type: kind === "date" ? "date" : "text", "aria-label": label, autocomplete: "off" });
+        input.value = f[key] === null || f[key] === undefined ? "" : String(f[key]);
+      }
+      input.addEventListener("input", syncTerm);
+      inputs[key] = input;
+      const tag = disputed.has(key) ? el("span", { class: "pill bad", text: "disputed" }) : null;
+      grid.append(el("label", { class: "brow" + (disputed.has(key) ? " disputed" : "") }, el("span", {}, label, " ", tag), input));
+    }
+    card.append(grid);
+    card.append(el("div", { class: "hint" }, "Contract term used for pricing and the quote: ", termEl,
+      " (12 months when the dates are unknown)."));
+    syncTerm();
+
+    // Discounts by SKU.
+    card.append(el("h3", { text: "Prior-contract discounts (% by SKU)" }));
+    const discRows = [];
+    const discBody = el("div", { class: "disc" });
+    const addDisc = (sku, pct) => {
+      const skuIn = el("input", { type: "text", "aria-label": "SKU ID", autocomplete: "off" });
+      const pctIn = el("input", { type: "text", inputmode: "decimal", "aria-label": "Discount %", autocomplete: "off" });
+      skuIn.value = sku || ""; pctIn.value = pct === undefined ? "" : String(pct);
+      const rm = el("button", { type: "button", "aria-label": "Remove discount", text: "✕" });
+      const row = el("div", { class: "disc-row" }, skuIn, pctIn, rm);
+      const rec = { skuIn, pctIn, row };
+      rm.addEventListener("click", () => { discRows.splice(discRows.indexOf(rec), 1); row.remove(); });
+      discRows.push(rec); discBody.append(row);
+    };
+    Object.entries(f.discounts).forEach(([sku, pct]) => addDisc(sku, pct));
+    const addBtn = el("button", { type: "button", text: "+ Add discount" });
+    addBtn.addEventListener("click", () => addDisc());
+    card.append(discBody, el("div", { class: "actions" }, addBtn));
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const confirmBtn = el("button", { class: "primary", type: "button", text: "Confirm baseline" });
+    confirmBtn.addEventListener("click", () => {
+      const out = collectBaseline(inputs, discRows);
+      msg.textContent = out.errors.join(" · ");
+      if (out.errors.length) return;
+      resolveCheckpoint(it, cp, { baseline: out.baseline }, confirmBtn);
+    });
+    card.append(el("div", { class: "actions" }, confirmBtn,
+      el("span", { class: "hint", text: "The conflicts are cleared and the values above become the baseline." })), msg);
+    return card;
+  }
+
+  // Put a picked source value into the matching input; returns false if it can't be read.
+  function applyOption(input, field, value) {
+    if (field === "contract_start" || field === "contract_end") {
+      const m = DATE_RE.exec(value);
+      if (!m) return false;
+      input.value = m[0];
+    } else if (field === "partner_margin") {
+      const n = parseFloat(value);
+      if (isNaN(n)) return false;
+      input.value = String(n);
+    } else if (field === "channel") {
+      const v = value.toLowerCase();
+      if (![...input.options].some((o) => o.value === v)) return false;
+      input.value = v;
+    } else {
+      input.value = value;
+    }
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  }
+
+  function collectBaseline(inputs, discRows) {
+    const errors = [], baseline = {};
+    for (const [key, label, kind] of BASELINE_INPUTS) {
+      const raw = inputs[key].value.trim();
+      if (key === "partner_margin") {
+        const n = Number(raw);
+        if (raw === "") baseline[key] = null;
+        else if (!(n >= 0 && n <= 100)) errors.push("Partner margin must be between 0 and 100");
+        else baseline[key] = n;
+      } else {
+        baseline[key] = raw === "" ? null : raw;
+      }
+    }
+    if (baseline.contract_start && baseline.contract_end && baseline.contract_end <= baseline.contract_start) {
+      errors.push("Contract end must be after the contract start");
+    }
+    const discounts = {};
+    for (const r of discRows) {
+      const sku = r.skuIn.value.trim(), pct = Number(r.pctIn.value);
+      if (!sku && r.pctIn.value.trim() === "") continue;           // an untouched blank row
+      if (!sku) errors.push("Every discount needs a SKU ID");
+      else if (r.pctIn.value.trim() === "" || !(pct >= 0 && pct <= 100)) errors.push(`${sku}: discount must be between 0 and 100`);
+      else if (sku in discounts) errors.push(`${sku}: listed more than once`);
+      else discounts[sku] = pct;
+    }
+    baseline.discounts = discounts;
+    return { errors: [...new Set(errors)], baseline };
   }
 
   // ---- Skyvine pricing ----

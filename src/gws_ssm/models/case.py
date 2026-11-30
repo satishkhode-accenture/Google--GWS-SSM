@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -63,13 +63,15 @@ class PriorContractData(BaseModel):
 
     @property
     def term_months(self) -> int:
-        """Contract term in months, at least 12 (the rule the quote builder and Skyvine filler use)."""
+        """Contract term in months, at least 12. The one rule used for pricing, the quote and Vector.
+
+        ``contract_end`` is the last day of the term (the quote builder sets its own end date to
+        start + term − 1 day), so a contract running 2024-01-01 → 2026-12-31 is 36 months. Counting
+        the raw month difference would give 35 and drop a whole contract year.
+        """
         if self.contract_start and self.contract_end:
-            months = (
-                (self.contract_end.year - self.contract_start.year) * 12
-                + self.contract_end.month
-                - self.contract_start.month
-            )
+            end = self.contract_end + timedelta(days=1)
+            months = (end.year - self.contract_start.year) * 12 + end.month - self.contract_start.month
             return max(months, 12)
         return 12
 

@@ -83,11 +83,4 @@ class SkyvineRequestFiller:
 
 
 def _term(baseline: PriorContractData | None) -> int:
-    if baseline and baseline.contract_start and baseline.contract_end:
-        return max(
-            (baseline.contract_end.year - baseline.contract_start.year) * 12
-            + baseline.contract_end.month
-            - baseline.contract_start.month,
-            12,
-        )
-    return 12
+    return baseline.term_months if baseline else 12

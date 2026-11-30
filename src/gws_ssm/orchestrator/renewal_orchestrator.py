@@ -152,8 +152,11 @@ class RenewalOrchestrator:
 
     async def _stage_pricing(self, state: RenewalState) -> None:
         # Phase 1: analyst confirms pricing with sales. Orchestrator waits.
-        # Once that checkpoint is resolved the case moves on to the opportunity stage.
+        # Once that checkpoint is resolved the case moves on to the opportunity stage, but nothing
+        # is built on a baseline whose source conflicts the analyst hasn't confirmed yet.
         if state.has_resolved(CheckpointType.PRICING_CONFIRM):
+            if state.open_checkpoints(CheckpointType.BASELINE_CONFLICTS):
+                return
             state.stage = RenewalStage.OPPORTUNITY
             state.add_audit("orchestrator", "pricing_confirmed")
             await self._store.save(state)

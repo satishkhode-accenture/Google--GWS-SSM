@@ -346,3 +346,34 @@ async def test_analysts_skyvine_pricing_reaches_the_quote_builder_and_filler(orc
     assert seen["fill"]["approved_skus"] == expected
     assert seen["fill"]["list_prices"] == {"GWS-BS": 14.4}
     assert s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+
+
+# ── baseline conflicts gate ──────────────────────────────────────────────────
+
+async def test_nothing_is_built_until_baseline_conflicts_are_confirmed(orch):
+    o = orch({"auto_resolved": True, "legal_entity_id": "LE1", "contact_id": "C1"})
+    s = state_at(RenewalStage.PRICING)
+    conflicts = s.add_checkpoint(CheckpointType.BASELINE_CONFLICTS, "Confirm baseline conflicts (1)")
+
+    await o._stage_pricing(s)                       # opens the pricing confirmation alongside
+    (pricing,) = s.open_checkpoints(CheckpointType.PRICING_CONFIRM)
+    s.resolve_checkpoint(pricing, "a@x.com")        # analyst confirms pricing with sales first
+    await o._stage_pricing(s)
+
+    assert s.stage == RenewalStage.PRICING          # still waiting on the baseline
+    assert o._stage_automator.received == [] and s.case.opportunity_id is None
+    assert o._entity_resolver.calls == 0
+    assert [c.type for c in s.open_checkpoints()] == [CheckpointType.BASELINE_CONFLICTS]
+
+    s.resolve_checkpoint(conflicts, "a@x.com")      # baseline confirmed -> the case moves on
+    await o._stage_pricing(s)
+    assert s.stage == RenewalStage.QUOTE and s.case.opportunity_id == "OPP-1"
+
+
+async def test_pricing_proceeds_normally_when_there_were_no_conflicts(orch):
+    o = orch({"auto_resolved": True, "legal_entity_id": "LE1", "contact_id": "C1"})
+    s = state_at(RenewalStage.PRICING)
+    await o._stage_pricing(s)
+    s.resolve_checkpoint(s.open_checkpoints(CheckpointType.PRICING_CONFIRM)[0])
+    await o._stage_pricing(s)
+    assert s.stage == RenewalStage.QUOTE

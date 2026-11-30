@@ -139,14 +139,7 @@ def _infer_billing_frequency(entitlements: list[dict[str, Any]]) -> str:
 
 
 def _term_from_baseline(baseline: PriorContractData | None) -> int:
-    if baseline and baseline.contract_start and baseline.contract_end:
-        months = (
-            (baseline.contract_end.year - baseline.contract_start.year) * 12
-            + baseline.contract_end.month
-            - baseline.contract_start.month
-        )
-        return max(months, 12)
-    return _DEFAULT_TERM_MONTHS
+    return baseline.term_months if baseline else _DEFAULT_TERM_MONTHS
 
 
 def _quote_to_vector_payload(quote: RenewalQuote) -> dict[str, Any]:

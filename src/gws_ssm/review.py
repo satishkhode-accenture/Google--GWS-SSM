@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,7 +24,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from gws_ssm.models.case import CaseStatus
+from gws_ssm.models.case import CaseStatus, Channel
 from gws_ssm.models.checkpoint import Checkpoint, CheckpointType
 from gws_ssm.models.renewal_state import RenewalStage, RenewalState
 
@@ -179,6 +181,61 @@ def pricing_context(state: RenewalState) -> dict[str, Any]:
     }
 
 
+BASELINE_FIELDS = (
+    "off_domain_email", "subscription_id", "plan", "channel", "contract_start", "contract_end",
+    "billing_id", "billing_frequency", "partner_margin", "discounts",
+)
+_CONFLICT_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*:\s*(.+)$", re.S)
+_SAYS_RE = re.compile(r"([A-Za-z][\w ./-]*?)\s+says\s+([^,;]+)")
+
+
+def parse_conflict(text: str) -> dict[str, Any]:
+    """Best-effort reading of a conflict the reconciliation agent wrote as prose.
+
+    The agent is asked for ``"<field>: <Source> says <value>, <Source> says <value>"``. When a
+    line follows that shape and names a baseline field, each source's value becomes a one-click
+    option on the screen; any other wording is shown as-is and the analyst edits the field by hand.
+    """
+    m = _CONFLICT_RE.match(text)
+    field = m.group(1) if m and m.group(1) in BASELINE_FIELDS else None
+    options = []
+    if m and field:
+        options = [
+            {"source": src.strip(), "value": val.strip().rstrip(".")}
+            for src, val in _SAYS_RE.findall(m.group(2))
+        ]
+    return {"text": text, "field": field, "options": options if len(options) >= 2 else []}
+
+
+def _date_only(dt: Any) -> str | None:
+    return dt.date().isoformat() if dt else None
+
+
+def baseline_view(state: RenewalState) -> dict[str, Any] | None:
+    """The reconciled baseline and the conflicts found while building it."""
+    b = state.prior_contract
+    if b is None:
+        return None
+    return {
+        "domain": b.domain,
+        "sources": list(b.sources),
+        "term_months": b.term_months,
+        "fields": {
+            "off_domain_email": b.off_domain_email,
+            "subscription_id": b.subscription_id,
+            "plan": b.plan,
+            "channel": str(b.channel) if b.channel else None,
+            "contract_start": _date_only(b.contract_start),
+            "contract_end": _date_only(b.contract_end),
+            "billing_id": b.billing_id,
+            "billing_frequency": b.billing_frequency,
+            "partner_margin": b.partner_margin,
+            "discounts": dict(b.discounts),
+        },
+        "conflicts": [parse_conflict(t) for t in b.source_conflicts],
+    }
+
+
 def queue_item(state: RenewalState) -> dict[str, Any]:
     """Flatten a case into what the review screen needs."""
     docs = []
@@ -212,6 +269,7 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
         "quote": quote_view(state),
         "skyvine_request_text": state.skyvine_request_text,
         "pricing": pricing_context(state) if state.open_checkpoints(CheckpointType.SKYVINE_PRICING) else None,
+        "baseline": baseline_view(state) if state.open_checkpoints(CheckpointType.BASELINE_CONFLICTS) else None,
     }
 
 
@@ -440,7 +498,101 @@ def _decide_skyvine_pricing(state: RenewalState, cp: Checkpoint, decision: dict[
     return {"skus": approved, "approval_ref": ref}
 
 
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _optional_text(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text")
+    value = value.strip()
+    if len(value) > 200:
+        raise ValueError(f"{label} is too long (200 characters at most)")
+    return value or None
+
+
+def _optional_date(value: Any, label: str) -> datetime | None:
+    text = _optional_text(value, label)
+    if text is None:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{label} must be a date like 2025-01-31") from None
+
+
+def _decide_baseline(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Confirm the renewal baseline, applying any corrections, and clear its source conflicts.
+
+    ``{"baseline": {field: value, ...}}`` holds the values being confirmed (only editable fields;
+    send every field to confirm it as shown). Contract dates drive the term used for pricing and
+    the quote, so they are validated as a pair.
+    """
+    b = state.prior_contract
+    if b is None:
+        raise ValueError("This case has no baseline to confirm")
+    given = decision.get("baseline")
+    if not isinstance(given, dict) or not given:
+        raise ValueError("Send the baseline values you are confirming")
+    unknown = sorted(set(given) - set(BASELINE_FIELDS))
+    if unknown:
+        raise ValueError(f"Not editable: {', '.join(unknown)}")
+
+    updates: dict[str, Any] = {}
+    for field in ("subscription_id", "plan", "billing_id", "billing_frequency"):
+        if field in given:
+            updates[field] = _optional_text(given[field], field.replace("_", " ").capitalize())
+    if "off_domain_email" in given:
+        email = _optional_text(given["off_domain_email"], "Off-domain email")
+        if email and not _EMAIL_RE.match(email):
+            raise ValueError("Off-domain email is not a valid email address")
+        updates["off_domain_email"] = email
+    if "channel" in given:
+        raw = _optional_text(given["channel"], "Channel")
+        try:
+            updates["channel"] = Channel(raw) if raw else None
+        except ValueError:
+            raise ValueError(f"Channel must be one of: {', '.join(c.value for c in Channel)}") from None
+    for field, label in (("contract_start", "Contract start"), ("contract_end", "Contract end")):
+        if field in given:
+            updates[field] = _optional_date(given[field], label)
+    if "partner_margin" in given:
+        pm = given["partner_margin"]
+        if pm is None or pm == "":
+            updates["partner_margin"] = None
+        else:
+            updates["partner_margin"] = _number(pm, "Partner margin", "value", 0, 100)
+    if "discounts" in given:
+        disc = given["discounts"]
+        if not isinstance(disc, dict):
+            raise ValueError("Discounts must be a SKU → percentage map")
+        updates["discounts"] = {}
+        for sku, pct in disc.items():
+            if not isinstance(sku, str) or not sku.strip():
+                raise ValueError("Every discount needs a SKU ID")
+            updates["discounts"][sku.strip()] = _number(pct, sku, "discount", 0, 100)
+
+    start = updates.get("contract_start", b.contract_start)
+    end = updates.get("contract_end", b.contract_end)
+    if start and end and end <= start:
+        raise ValueError("Contract end must be after the contract start")
+
+    resolved = list(b.source_conflicts)
+    confirmed = b.model_copy(update={**updates, "source_conflicts": []})
+    state.prior_contract = confirmed
+    state.case.prior_contract = confirmed
+    return {
+        "baseline": {
+            k: (v.isoformat() if isinstance(v, datetime) else str(v) if isinstance(v, Channel) else v)
+            for k, v in updates.items()
+        },
+        "resolved_conflicts": resolved,
+    }
+
+
 _DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
+    CheckpointType.BASELINE_CONFLICTS: _decide_baseline,
     CheckpointType.ENTITY_CHOICE: _decide_entity,
     CheckpointType.QUOTE_REVIEW: _decide_quote_review,
     CheckpointType.SKYVINE_PRICING: _decide_skyvine_pricing,

@@ -8,6 +8,7 @@ and asks the analyst to confirm before anything is built.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from google.adk.agents import LlmAgent
@@ -45,6 +46,17 @@ Respond with ONLY a JSON object matching the baseline schema.
 """
 
 
+def _parse_dt(value: Any) -> datetime | None:
+    """ISO date/datetime from the model's JSON; anything unreadable is treated as unknown."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip())
+    except ValueError:
+        logger.warning("Ignoring unreadable contract date from reconciliation: %r", value)
+        return None
+
+
 class ReconciliationAgent:
     def __init__(self) -> None:
         self._audit = AuditLogger()
@@ -76,6 +88,8 @@ class ReconciliationAgent:
             subscription_id=raw.get("subscription_id"),
             plan=raw.get("plan"),
             channel=Channel(raw["channel"]) if raw.get("channel") else None,
+            contract_start=_parse_dt(raw.get("contract_start")),
+            contract_end=_parse_dt(raw.get("contract_end")),
             billing_id=raw.get("billing_id"),
             billing_frequency=raw.get("billing_frequency"),
             partner_margin=raw.get("partner_margin"),

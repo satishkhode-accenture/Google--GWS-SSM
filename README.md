@@ -19,7 +19,8 @@ a `payload` with the data a screen needs, and, once answered, the analyst's `dec
 | `entity_choice` | The Entity Resolver can't pick one legal entity / contact | Built: candidate picker + manual entry |
 | `quote_review` | The quote has been built and validated | Built: quote, issues, editable approval reason, approve / send back |
 | `skyvine_pricing` | The quote stage has no approved SKU pricing yet (also after a quote is sent back) | Built: pricing table with suggestions |
-| `baseline_conflicts`, `pricing_confirm`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
+| `baseline_conflicts` | The reconciliation agent found disagreements between Google Admin, Oreo and Cloud Orders Reporting | Built: conflicts with one-click choices + editable baseline |
+| `pricing_confirm`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
 
 Resolving a checkpoint records the decision, adds an audit entry, and **re-runs the case**, so the
 orchestrator picks up where it waited. Adding the same checkpoint again while one is open does
@@ -50,6 +51,25 @@ close date) as radio options, plus "Enter manually". A candidate without a legal
 contact ID can't be picked. The choice is saved to `case.metadata["entity_resolution"]`, which the
 orchestrator uses to create the Vector opportunity and the quote builder reads later; the agent is
 not asked again.
+
+**Baseline conflicts** — the reconciled baseline (subscription, plan, channel, contract dates,
+billing, partner margin, prior discounts by SKU) next to the conflicts found while building it.
+The reconciliation agent writes conflicts as prose; when a line looks like
+`contract_end: Admin says 2024-12-31, Oreo says 2025-01-15` each source's value becomes a
+"Use ... (Source)" button that fills the field, and the disputed fields are highlighted. Other
+wording is shown as-is for the analyst to resolve by editing. A live readout shows the contract term
+the dates produce, since it sets the number of pricing years and the quote term.
+
+"Confirm baseline" validates and stores the values on the case (`prior_contract` and
+`case.prior_contract`), clears `source_conflicts`, and keeps the disputed text and the chosen values
+in the checkpoint decision for the audit trail. Only the editable fields above can change (not the
+domain or sources); dates must be valid with the end after the start, partner margin and discounts
+0–100, channel one of direct / reseller / distributor. The orchestrator won't move a case from
+PRICING to the opportunity stage while this checkpoint is open, even if pricing was confirmed.
+
+**Contract term.** One rule, `PriorContractData.term_months`, is used by the review screens, the
+quote builder, the Skyvine filler and the Vector opportunity: the end date is the term's last day, so
+2024-01-01 → 2026-12-31 is 36 months, with a minimum of 12 and 12 when dates are unknown.
 
 **Skyvine pricing** — a table of the approved SKUs: ID, name, quantity, list price (per seat per
 month) and discount, with live net price and first-year value per row. For a multi-year term there
@@ -88,7 +108,7 @@ note), and the drafted approval reason as editable text.
 | `GET /review` | The screen ([`static/review.html`](src/gws_ssm/static/review.html), no build step, no external assets) |
 | `GET /review/queue` | Cases waiting on an analyst, oldest first, with their open checkpoints |
 | `POST /cases/{id}/documents/review` | Body: `doc_id`, `corrections` (`field → value`), `confirmed` (field list), `analyst_email` |
-| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Skyvine pricing: `{"skus": [{"sku_id", "sku_name", "quantity", "list_price", "discount" or "year_discounts"}], "approval_ref"}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
+| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Baseline conflicts: `{"baseline": {"contract_end": "2026-12-31", "partner_margin": 12, "discounts": {...}, ...}}`. Skyvine pricing: `{"skus": [{"sku_id", "sku_name", "quantity", "list_price", "discount" or "year_discounts"}], "approval_ref"}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
 | `POST /cases/{id}/advance` | Unchanged: bulk-resolves **all** open checkpoints and re-runs (for Cloud Workflows / old clients) |
 
 Code: [`review.py`](src/gws_ssm/review.py). Notes:
