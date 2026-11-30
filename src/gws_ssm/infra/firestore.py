@@ -46,6 +46,14 @@ class StateStore:
         fields["updated_at"] = datetime.utcnow().isoformat()
         await self._ref(case_id).update(fields)
 
+    async def list_with_pending(self) -> list[RenewalState]:
+        """Return full state for non-terminal cases (callers filter for analyst work).
+
+        Firestore cannot query for a non-empty array, so filtering happens in Python.
+        """
+        query = self._db.collection(_COLLECTION).where("stage", "not-in", ["done", "error"])
+        return [RenewalState.model_validate(d.to_dict()) for d in await query.get()]
+
     async def list_active(self) -> list[str]:
         """Return case_ids for all non-terminal renewals."""
         terminal = {"done", "error"}

@@ -6,6 +6,7 @@ Endpoints:
   POST /cases/{id}/advance  — analyst confirms a human checkpoint and re-runs
   POST /cases/{id}/document — ingest a document from the intake form
   GET  /cases/{id}          — read state (for the analyst cockpit)
+  GET  /review              — analyst review queue screen (see gws_ssm/review.py)
   GET  /health              — liveness probe
 """
 
@@ -22,6 +23,7 @@ from pydantic import BaseModel
 from gws_ssm.config import get_settings
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
+from gws_ssm.review import build_router
 from gws_ssm.services.opportunity_scanner import OpportunityScanner
 
 logging.basicConfig(level=get_settings().log_level)
@@ -44,6 +46,8 @@ app = FastAPI(
 _scanner = OpportunityScanner()
 _orchestrator = RenewalOrchestrator()
 _store = StateStore()
+
+app.include_router(build_router(_store))
 
 
 # ── Health ────────────────────────────────────────────────────────────────────

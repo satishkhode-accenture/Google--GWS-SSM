@@ -4,7 +4,45 @@ FastAPI service (Cloud Run) that automates Google Workspace renewal quote config
 Google ADK agents, Gemini, and GCP services. See [`main.py`](main.py) for the HTTP routes and
 [`src/gws_ssm/agents/`](src/gws_ssm/agents/) for the agents.
 
-This README covers the **RAG pipeline** used by the Document Intake Agent.
+This README covers the **analyst review queue** screen and the **RAG pipeline** used by the
+Document Intake Agent.
+
+## Analyst review queue
+
+Open `/review` on the running service (e.g. `http://localhost:8080/review`). Deep-link to a case
+with `/review#case=<case_id>`.
+
+The screen lists every non-terminal case that has pending analyst tasks or doubtful extracted
+fields, longest-waiting first, with search and an "only doubtful fields" filter. For a selected
+case it shows the pending tasks, and for each document an editable table of its doubtful
+fields:
+
+- **Unchanged value** → confirmed as extracted.
+- **Edited value** → saved as a correction (numbers stay numbers; objects/lists are edited as JSON).
+- **Field not found in the document** → enter a value; if left empty it stays in the queue.
+
+"Save review" writes the decisions to the case, removes the resolved fields from
+`doubtful_fields`, drops that document's automatic "Review ..." task once nothing is left, and
+adds an audit entry. "Mark resolved & continue case" calls the existing
+`POST /cases/{id}/advance` and is enabled only when no doubtful fields remain.
+
+| Route | Purpose |
+|---|---|
+| `GET /review` | The screen ([`static/review.html`](src/gws_ssm/static/review.html), no build step, no external assets) |
+| `GET /review/queue` | Cases waiting on an analyst, oldest first |
+| `POST /cases/{id}/documents/review` | Body: `doc_id`, `corrections` (`field → value`), `confirmed` (field list), `analyst_email` |
+
+Code: [`review.py`](src/gws_ssm/review.py). Notes:
+
+- The analyst email is typed into the screen and recorded in the audit trail; it is **not
+  verified**. Put the service behind Cloud Run IAM / IAP if the queue must be access-controlled.
+- "Continue" clears **all** pending tasks on the case (existing `advance` behaviour), including
+  non-document ones. The screen warns about this before it asks for confirmation.
+- Extracted text is untrusted (it comes from OCR); the page renders it only as text.
+- Saving loads and rewrites the whole case document, as `advance` does, so a save that overlaps
+  an orchestrator run on the same case can overwrite the other's changes.
+- The queue endpoint reads all non-terminal cases and filters in memory; fine for hundreds of
+  cases, revisit if volume grows.
 
 ## What the RAG pipeline does
 

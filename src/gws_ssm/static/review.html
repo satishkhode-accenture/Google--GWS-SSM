@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analyst Review Queue</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dfe3ea;
+    --accent: #1a56db; --accent-text: #ffffff; --warn-bg: #fff4d6; --warn-text: #7a5300;
+    --ok-bg: #dcf5e4; --ok-text: #14633a; --err-bg: #fde3e3; --err-text: #9b1c1c;
+    --pill: #e9edf5; --focus: #1a56db;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #12151b; --panel: #1b2029; --text: #e7eaf0; --muted: #9aa4b5; --line: #2c3340;
+      --accent: #6ea0ff; --accent-text: #0b1220; --warn-bg: #3a2f10; --warn-text: #f3cf7a;
+      --ok-bg: #12301f; --ok-text: #8fdcaa; --err-bg: #3b1818; --err-text: #f4a3a3;
+      --pill: #262d3a; --focus: #6ea0ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  button, input { font: inherit; color: inherit; }
+
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px;
+    padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 16px; margin: 0; }
+  header .count { color: var(--muted); }
+  header .spacer { flex: 1; }
+  header label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  header input[type=email] { width: 220px; }
+
+  input[type=text], input[type=email], input[type=search], textarea {
+    padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--bg); width: 100%;
+  }
+  textarea { font-family: ui-monospace, Menlo, Consolas, monospace; min-height: 72px; resize: vertical; }
+  button {
+    padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: 340px 1fr; }
+  #list-pane { border-right: 1px solid var(--line); overflow: auto; background: var(--panel); }
+  #detail-pane { overflow: auto; padding: 16px; }
+
+  .filters { padding: 12px; display: grid; gap: 8px; border-bottom: 1px solid var(--line); }
+  .filters label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+
+  ul.cases { list-style: none; margin: 0; padding: 0; }
+  ul.cases button.case {
+    display: block; width: 100%; text-align: left; border: 0; border-radius: 0;
+    border-bottom: 1px solid var(--line); background: transparent; padding: 10px 12px;
+  }
+  ul.cases button.case[aria-current="true"] { background: var(--pill); }
+  .case .name { font-weight: 600; }
+  .case .sub { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; }
+
+  .pill {
+    display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--pill);
+    font-size: 12px; color: var(--muted);
+  }
+  .pill.warn { background: var(--warn-bg); color: var(--warn-text); }
+
+  .empty, .loading { padding: 32px 16px; color: var(--muted); text-align: center; }
+  .banner { margin: 12px; padding: 8px 12px; border-radius: 6px; }
+  .banner.err { background: var(--err-bg); color: var(--err-text); }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .card h2 { font-size: 14px; margin: 0 0 10px; }
+  .case-head h2 { font-size: 18px; margin: 0; }
+  .case-head .meta { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-top: 6px; align-items: center; color: var(--muted); }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  a { color: var(--accent); }
+
+  ul.tasks { margin: 0; padding-left: 18px; }
+  ul.tasks li { margin: 2px 0; }
+
+  #list-pane, #detail-pane { min-width: 0; }
+  table.fields { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  table.fields th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 4px 8px 4px 0; }
+  table.fields td { padding: 6px 8px 6px 0; vertical-align: top; border-top: 1px solid var(--line); }
+  table.fields td.fname { width: 30%; word-break: break-word; }
+  .hint { font-size: 12px; margin-top: 2px; color: var(--muted); }
+  .hint.err { color: var(--err-text); }
+  tr.changed .hint.state { color: var(--accent); }
+
+  .doc-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .actions { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  details summary { cursor: pointer; color: var(--muted); margin-top: 10px; }
+  details dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 8px 0 0; }
+  details dt { color: var(--muted); }
+  details dd { margin: 0; word-break: break-word; }
+
+  #toast {
+    position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+    padding: 8px 14px; border-radius: 8px; max-width: calc(100% - 32px); display: none;
+  }
+  #toast.ok { background: var(--ok-bg); color: var(--ok-text); display: block; }
+  #toast.err { background: var(--err-bg); color: var(--err-text); display: block; }
+
+  #back { display: none; margin-bottom: 12px; }
+  @media (max-width: 800px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    #detail-pane { display: none; padding: 12px; }
+    body.detail-open #list-pane { display: none; }
+    body.detail-open #detail-pane { display: block; }
+    body.detail-open #back { display: inline-block; }
+    header label { flex: 1 1 100%; }
+    header input[type=email] { flex: 1; width: auto; min-width: 0; }
+    table.fields td.fname { width: 34%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Analyst review queue</h1>
+  <span class="count" id="count" aria-live="polite"></span>
+  <span class="spacer"></span>
+  <label>Analyst email
+    <input type="email" id="analyst" placeholder="you@company.com" autocomplete="email">
+  </label>
+  <button id="refresh" type="button">Refresh</button>
+</header>
+
+<main>
+  <section id="list-pane" aria-label="Cases waiting for review">
+    <div class="filters">
+      <input type="search" id="search" placeholder="Search customer, domain or case ID" aria-label="Search cases">
+      <label><input type="checkbox" id="only-doubtful"> Only cases with doubtful fields</label>
+    </div>
+    <div id="list"></div>
+  </section>
+  <section id="detail-pane" aria-label="Case detail">
+    <button id="back" type="button">&larr; Back to queue</button>
+    <div id="detail"></div>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const state = { items: [], selected: null, loaded: false, error: null };
+  const $ = (id) => document.getElementById(id);
+
+  // ---- helpers (all rendering goes through el()/textContent: OCR text is untrusted) ----
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+      else if (v === true) node.setAttribute(k, "");
+      else if (v !== false && v != null) node.setAttribute(k, v);
+    }
+    for (const c of children.flat()) if (c != null) node.append(c);
+    return node;
+  }
+
+  function ago(iso) {
+    // The API sends UTC timestamps without a zone suffix; without "Z" the browser reads them as local time.
+    const utc = /(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + "Z";
+    const s = Math.max(0, (Date.now() - new Date(utc).getTime()) / 1000);
+    if (isNaN(s)) return "";
+    if (s < 3600) return Math.max(1, Math.round(s / 60)) + " min";
+    if (s < 86400) return Math.round(s / 3600) + " h";
+    return Math.round(s / 86400) + " d";
+  }
+
+  function toast(msg, kind = "ok") {
+    const t = $("toast");
+    t.textContent = msg; t.className = kind;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.className = ""; t.textContent = ""; }, kind === "err" ? 7000 : 3500);
+  }
+
+  function analystEmail() { return $("analyst").value.trim(); }
+  function requireAnalyst() {
+    const email = analystEmail();
+    if (!email || !$("analyst").checkValidity()) {
+      $("analyst").focus();
+      toast("Enter your email first so the action is attributed to you.", "err");
+      return null;
+    }
+    return email;
+  }
+
+  async function api(path, options) {
+    const res = await fetch(path, options);
+    let body = null;
+    try { body = await res.json(); } catch (_) { /* non-JSON error body */ }
+    if (!res.ok) {
+      const d = body && body.detail;
+      throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : `Request failed (${res.status})`);
+    }
+    return body;
+  }
+
+  const postJson = (path, data) =>
+    api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+
+  // ---- value <-> input conversion ----
+  function toInputText(v) {
+    if (v === undefined || v === null) return "";
+    return typeof v === "object" ? JSON.stringify(v, null, 2) : String(v);
+  }
+  // Returns {ok, value|error}. Keeps the original type where it can.
+  function fromInputText(text, original) {
+    if (original !== null && typeof original === "object") {
+      try { return { ok: true, value: JSON.parse(text) }; }
+      catch (e) { return { ok: false, error: "Not valid JSON" }; }
+    }
+    if (typeof original === "number") {
+      const n = Number(text);
+      return text.trim() !== "" && !isNaN(n) ? { ok: true, value: n } : { ok: false, error: "Enter a number" };
+    }
+    return { ok: true, value: text };
+  }
+
+  // ---- list ----
+  function visibleItems() {
+    const q = $("search").value.trim().toLowerCase();
+    const onlyDoubtful = $("only-doubtful").checked;
+    return state.items.filter((it) => {
+      if (onlyDoubtful && it.doubtful_count === 0) return false;
+      if (!q) return true;
+      return [it.customer_name, it.domain, it.case_id].some((s) => (s || "").toLowerCase().includes(q));
+    });
+  }
+
+  function renderList() {
+    const host = $("list");
+    host.replaceChildren();
+    if (state.error) {
+      host.append(el("div", { class: "banner err", role: "alert", text: state.error }));
+    }
+    if (!state.loaded) { host.append(el("div", { class: "loading", text: "Loading…" })); return; }
+
+    const items = visibleItems();
+    $("count").textContent = `${state.items.length} waiting`;
+    if (!items.length) {
+      host.append(el("div", { class: "empty", text: state.items.length ? "No cases match the filters." : "Nothing waiting for review. 🎉" }));
+      return;
+    }
+    const ul = el("ul", { class: "cases" });
+    for (const it of items) {
+      const sub = el("div", { class: "sub" },
+        el("span", { class: "pill", text: it.stage }),
+        it.doubtful_count ? el("span", { class: "pill warn", text: `${it.doubtful_count} doubtful` }) : null,
+        el("span", { text: `${it.pending_items.length} task${it.pending_items.length === 1 ? "" : "s"}` }),
+        el("span", { text: `waiting ${ago(it.updated_at)}` }),
+      );
+      ul.append(el("li", {},
+        el("button", {
+          class: "case", type: "button",
+          "aria-current": it.case_id === state.selected ? "true" : "false",
+          onclick: () => select(it.case_id),
+        }, el("div", { class: "name", text: it.customer_name || it.case_id }),
+           el("div", { class: "mono", text: it.domain }), sub)));
+    }
+    host.append(ul);
+  }
+
+  // ---- detail ----
+  function select(caseId) {
+    state.selected = caseId;
+    try { history.replaceState(null, "", "#case=" + encodeURIComponent(caseId)); } catch (_) {}
+    document.body.classList.add("detail-open");
+    renderList(); renderDetail();
+  }
+
+  function safeUrl(u) {
+    try { const x = new URL(u); return x.protocol === "https:" || x.protocol === "http:" ? x.href : null; }
+    catch (_) { return null; }
+  }
+
+  function renderDetail() {
+    const host = $("detail");
+    host.replaceChildren();
+    const it = state.items.find((i) => i.case_id === state.selected);
+    if (!it) {
+      host.append(el("div", { class: "empty", text: state.selected ? "This case is no longer in the queue." : "Select a case to review." }));
+      return;
+    }
+
+    const link = it.vector_case_url && safeUrl(it.vector_case_url);
+    host.append(el("div", { class: "card case-head" },
+      el("h2", { text: it.customer_name || it.case_id }),
+      el("div", { class: "meta" },
+        el("span", { class: "mono", text: it.domain }),
+        el("span", { class: "pill", text: `stage: ${it.stage}` }),
+        el("span", { class: "pill", text: it.status }),
+        el("span", { class: "pill", text: it.channel }),
+        link ? el("a", { href: link, target: "_blank", rel: "noopener noreferrer", text: `Case ${it.case_id}` })
+             : el("span", { class: "mono", text: `Case ${it.case_id}` }),
+        el("span", { text: `waiting ${ago(it.updated_at)}` }))));
+
+    if (it.pending_items.length) {
+      host.append(el("div", { class: "card" }, el("h2", { text: "Pending tasks" }),
+        el("ul", { class: "tasks" }, it.pending_items.map((t) => el("li", { text: t })))));
+    }
+
+    for (const doc of it.documents) host.append(renderDoc(it, doc));
+
+    const remaining = it.doubtful_count;
+    const cont = el("button", { class: "primary", type: "button", disabled: remaining > 0, text: "Mark resolved & continue case",
+      onclick: () => advance(it, cont) });
+    host.append(el("div", { class: "card" }, el("h2", { text: "Continue" }),
+      el("div", { class: "hint", text: remaining > 0
+        ? `Resolve the ${remaining} doubtful field${remaining === 1 ? "" : "s"} above first.`
+        : "This clears ALL pending tasks for the case and re-runs it, so make sure any other tasks listed above are done." }),
+      el("div", { class: "actions" }, cont)));
+  }
+
+  function renderDoc(it, doc) {
+    const card = el("div", { class: "card" });
+    card.append(el("div", { class: "doc-head" },
+      el("h2", { text: `${doc.doc_id}` }),
+      el("span", { class: "pill", text: doc.doc_type + (doc.ocr_confidence != null ? ` · OCR ${Math.round(doc.ocr_confidence * 100)}%` : "") })));
+
+    if (doc.doubtful.length) {
+      const rows = [];
+      const tbody = el("tbody");
+      for (const d of doc.doubtful) {
+        const multiline = d.value !== null && typeof d.value === "object";
+        const input = multiline ? el("textarea", { "aria-label": d.field }) : el("input", { type: "text", "aria-label": d.field });
+        input.value = toInputText(d.value);
+        const original = input.value;
+        const hint = el("div", { class: "hint state", text: d.present ? "As extracted — edit to correct" : "Not found in the document — enter a value" });
+        const tr = el("tr", {}, el("td", { class: "fname mono", text: d.field }), el("td", {}, input, hint));
+        input.addEventListener("input", () => {
+          tr.classList.toggle("changed", input.value !== original);
+          hint.className = "hint state";
+          hint.textContent = input.value !== original ? "Edited" : (d.present ? "As extracted — edit to correct" : "Not found in the document — enter a value");
+        });
+        rows.push({ d, input, original, hint });
+        tbody.append(tr);
+      }
+      card.append(el("table", { class: "fields" },
+        el("thead", {}, el("tr", {}, el("th", { text: "Doubtful field" }), el("th", { text: "Value" }))), tbody));
+
+      const btn = el("button", { class: "primary", type: "button", text: "Save review" });
+      btn.addEventListener("click", () => submitDoc(it, doc, rows, btn));
+      card.append(el("div", { class: "actions" }, btn,
+        el("span", { class: "hint", text: "Unchanged values are confirmed as-is. Missing fields left empty stay in the queue." })));
+    } else {
+      card.append(el("div", { class: "hint", text: "No doubtful fields." }));
+    }
+
+    const others = Object.entries(doc.extracted_fields).filter(([k]) => !doc.doubtful.some((d) => d.field === k));
+    if (others.length) {
+      card.append(el("details", {}, el("summary", { text: `${others.length} other extracted field${others.length === 1 ? "" : "s"}` }),
+        el("dl", {}, others.flatMap(([k, v]) => [el("dt", { class: "mono", text: k }), el("dd", { class: "mono", text: toInputText(v) })]))));
+    }
+    return card;
+  }
+
+  async function submitDoc(it, doc, rows, btn) {
+    const email = requireAnalyst();
+    if (!email) return;
+
+    const corrections = {}, confirmed = [];
+    let invalid = 0;
+    for (const r of rows) {
+      r.hint.className = "hint state";
+      const text = r.input.value;
+      if (!r.d.present && text.trim() === "") continue;            // nothing to save: leave doubtful
+      if (text === r.original && r.d.present) { confirmed.push(r.d.field); continue; }
+      const parsed = fromInputText(text, r.d.value);
+      if (!parsed.ok) { invalid++; r.hint.className = "hint err"; r.hint.textContent = parsed.error; continue; }
+      corrections[r.d.field] = parsed.value;
+    }
+    if (invalid) { toast(`Fix ${invalid} invalid value${invalid === 1 ? "" : "s"} first.`, "err"); return; }
+    if (!confirmed.length && !Object.keys(corrections).length) { toast("Nothing to save yet.", "err"); return; }
+
+    btn.disabled = true;
+    try {
+      const res = await postJson(`/cases/${encodeURIComponent(it.case_id)}/documents/review`,
+        { doc_id: doc.doc_id, corrections, confirmed, analyst_email: email });
+      toast(res.remaining_doubtful.length ? `Saved. ${res.remaining_doubtful.length} still doubtful.` : "Saved. All fields in this document are resolved.");
+      await load();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function advance(it, btn) {
+    const email = requireAnalyst();
+    if (!email) return;
+    if (!confirm(`Clear all ${it.pending_items.length} pending task(s) for ${it.customer_name || it.case_id} and re-run the case?`)) return;
+    btn.disabled = true;
+    try {
+      await postJson(`/cases/${encodeURIComponent(it.case_id)}/advance`, { analyst_email: email });
+      toast("Case resumed.");
+      state.selected = null;
+      document.body.classList.remove("detail-open");
+      await load();
+    } catch (e) {
+      toast(e.message, "err");
+      btn.disabled = false;
+    }
+  }
+
+  // ---- data ----
+  async function load() {
+    try {
+      const data = await api("/review/queue");
+      state.items = data.items; state.error = null;
+    } catch (e) {
+      state.error = "Could not load the queue: " + e.message;
+    }
+    state.loaded = true;
+    renderList(); renderDetail();
+  }
+
+  // ---- init ----
+  try { $("analyst").value = localStorage.getItem("analystEmail") || ""; } catch (_) {}
+  $("analyst").addEventListener("change", () => { try { localStorage.setItem("analystEmail", analystEmail()); } catch (_) {} });
+  $("refresh").addEventListener("click", load);
+  $("search").addEventListener("input", renderList);
+  $("only-doubtful").addEventListener("change", renderList);
+  $("back").addEventListener("click", () => document.body.classList.remove("detail-open"));
+  const m = /^#case=(.+)$/.exec(location.hash);          // deep link: /review#case=<case_id>
+  if (m) { try { state.selected = decodeURIComponent(m[1]); document.body.classList.add("detail-open"); } catch (_) {} }
+  renderList(); renderDetail(); load();
+  // Auto-refresh, but never while the analyst is typing or has unsaved edits (a re-render would drop them).
+  setInterval(() => {
+    const editing = document.activeElement && document.activeElement.matches("input, textarea");
+    if (!document.hidden && !editing && !document.querySelector("tr.changed")) load();
+  }, 60000);
+})();
+</script>
+</body>
+</html>
