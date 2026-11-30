@@ -85,8 +85,25 @@
   .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
   a { color: var(--accent); }
 
-  ul.tasks { margin: 0; padding-left: 18px; }
-  ul.tasks li { margin: 2px 0; }
+  ul.tasks { margin: 0; padding: 0; list-style: none; }
+  ul.tasks li { padding: 10px 0; border-top: 1px solid var(--line); }
+  ul.tasks li:first-child { border-top: 0; padding-top: 0; }
+  ul.tasks .actions { margin-top: 8px; }
+
+  .question { white-space: pre-wrap; margin-bottom: 6px; }
+  .options { display: grid; gap: 8px; margin: 12px 0; }
+  label.option {
+    display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px;
+    border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+  }
+  label.option:has(input:checked) { border-color: var(--accent); background: var(--pill); }
+  label.option.disabled { opacity: .6; cursor: not-allowed; }
+  label.option input { margin-top: 3px; }
+  .opt-title { font-weight: 600; }
+  .manual { display: grid; gap: 8px; margin-bottom: 8px; }
+  .manual[hidden] { display: none; }
+  .mrow { display: grid; grid-template-columns: 160px 1fr; gap: 8px; align-items: center; }
+  @media (max-width: 800px) { .mrow { grid-template-columns: 1fr; gap: 2px; } }
 
   #list-pane, #detail-pane { min-width: 0; }
   table.fields { width: 100%; border-collapse: collapse; table-layout: fixed; }
@@ -309,21 +326,128 @@
              : el("span", { class: "mono", text: `Case ${it.case_id}` }),
         el("span", { text: `waiting ${ago(it.updated_at)}` }))));
 
-    if (it.pending_items.length) {
+    // One card per open checkpoint. Types with a dedicated screen get it; the rest are plain tasks.
+    const tasks = it.checkpoints.filter((c) => c.type !== "entity_choice");
+    for (const cp of it.checkpoints.filter((c) => c.type === "entity_choice")) host.append(renderEntityChoice(it, cp));
+    if (tasks.length) {
       host.append(el("div", { class: "card" }, el("h2", { text: "Pending tasks" }),
-        el("ul", { class: "tasks" }, it.pending_items.map((t) => el("li", { text: t })))));
+        el("ul", { class: "tasks" }, tasks.map((cp) => renderTask(it, cp)))));
     }
 
     for (const doc of it.documents) host.append(renderDoc(it, doc));
 
-    const remaining = it.doubtful_count;
-    const cont = el("button", { class: "primary", type: "button", disabled: remaining > 0, text: "Mark resolved & continue case",
-      onclick: () => advance(it, cont) });
-    host.append(el("div", { class: "card" }, el("h2", { text: "Continue" }),
-      el("div", { class: "hint", text: remaining > 0
-        ? `Resolve the ${remaining} doubtful field${remaining === 1 ? "" : "s"} above first.`
-        : "This clears ALL pending tasks for the case and re-runs it, so make sure any other tasks listed above are done." }),
-      el("div", { class: "actions" }, cont)));
+    if (it.doubtful_count === 0 && !it.checkpoints.length) {
+      host.append(el("div", { class: "hint", text: "Nothing left for this case. It will leave the queue after the next refresh." }));
+    }
+  }
+
+  // A task without its own screen: show the title, any payload details as text, and a "Mark done" button.
+  function renderTask(it, cp) {
+    const li = el("li", { class: "task" });
+    li.append(el("div", { text: cp.title }));
+    const details = Object.entries(cp.payload || {}).filter(([, v]) => v !== "" && v != null && !(Array.isArray(v) && !v.length));
+    if (details.length) {
+      li.append(el("details", {}, el("summary", { text: "Details" }),
+        el("dl", {}, details.flatMap(([k, v]) => [el("dt", { class: "mono", text: k }), el("dd", { class: "mono", text: toInputText(v) })]))));
+    }
+    const blocked = cp.type === "field_review" && it.documents.some((d) => d.doc_id === cp.key && d.doubtful.length);
+    if (blocked) {
+      li.append(el("div", { class: "hint", text: "Resolve this by reviewing the document's doubtful fields below." }));
+    } else {
+      const btn = el("button", { type: "button", text: "Mark done" });
+      btn.addEventListener("click", () => resolveCheckpoint(it, cp, {}, btn));
+      li.append(el("div", { class: "actions" }, btn));
+    }
+    return li;
+  }
+
+  const ENTITY_LABELS = [
+    ["legal_entity_id", "Legal entity ID", true], ["legal_entity_name", "Legal entity name", false],
+    ["contact_id", "Contact ID", true], ["contact_name", "Contact name", false],
+    ["billing_account_id", "Billing account ID", false], ["ppid", "PPID", false],
+  ];
+
+  function renderEntityChoice(it, cp) {
+    const p = cp.payload || {};
+    const candidates = Array.isArray(p.candidates) ? p.candidates : [];
+    const group = "entity-" + cp.id;
+    const card = el("div", { class: "card" }, el("h2", { text: "Choose the legal entity and primary contact" }));
+    if (p.question) card.append(el("div", { class: "question", text: p.question }));
+    if (p.reasoning) card.append(el("div", { class: "hint", text: "Why it's ambiguous: " + p.reasoning }));
+
+    const options = el("div", { class: "options", role: "radiogroup", "aria-label": "Entity options" });
+    let selected = candidates.length ? null : "manual";
+    const manualBox = el("div", { class: "manual" });
+    const sync = () => { manualBox.hidden = selected !== "manual"; };
+
+    candidates.forEach((c, i) => {
+      const complete = ENTITY_LABELS.filter(([, , req]) => req).every(([k]) => c[k] != null && String(c[k]).trim() !== "");
+      const radio = el("input", { type: "radio", name: group, value: String(i), disabled: !complete });
+      radio.addEventListener("change", () => { selected = i; sync(); });
+      const lines = el("div", { class: "opt-body" },
+        el("div", { class: "opt-title", text: `${c.legal_entity_name || c.legal_entity_id || "(no legal entity)"}` }),
+        el("div", { text: `Contact: ${c.contact_name || "—"}${c.contact_id ? " (" + c.contact_id + ")" : ""}` }),
+        el("div", { class: "mono hint", text: [
+          c.legal_entity_id ? "entity " + c.legal_entity_id : null,
+          c.billing_account_id ? "billing " + c.billing_account_id : null,
+          c.ppid ? "ppid " + c.ppid : null,
+          c.close_date ? "closed " + c.close_date : null,
+        ].filter(Boolean).join(" · ") }),
+        complete ? null : el("div", { class: "hint err", text: "Missing a legal entity ID or contact ID — enter it manually." }));
+      options.append(el("label", { class: "option" + (complete ? "" : " disabled") }, radio, lines));
+    });
+
+    const manualRadio = el("input", { type: "radio", name: group, value: "manual", checked: selected === "manual" });
+    manualRadio.addEventListener("change", () => { selected = "manual"; sync(); });
+    options.append(el("label", { class: "option" }, manualRadio, el("div", { class: "opt-body" },
+      el("div", { class: "opt-title", text: "Enter manually" }))));
+    card.append(options);
+
+    const manual = {};
+    for (const [key, label, req] of ENTITY_LABELS) {
+      const input = el("input", { type: "text", "aria-label": label, autocomplete: "off" });
+      input.value = (p.proposal && p.proposal[key]) || "";
+      manual[key] = input;
+      manualBox.append(el("label", { class: "mrow" }, el("span", { text: label + (req ? " *" : "") }), input));
+    }
+    card.append(manualBox);
+    sync();
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const btn = el("button", { class: "primary", type: "button", text: "Use this entity" });
+    btn.addEventListener("click", () => {
+      msg.textContent = "";
+      if (selected === null) { msg.textContent = "Select an option first."; return; }
+      let decision;
+      if (selected === "manual") {
+        const m = {};
+        for (const [k] of ENTITY_LABELS) if (manual[k].value.trim()) m[k] = manual[k].value.trim();
+        const missing = ENTITY_LABELS.filter(([k, , req]) => req && !m[k]).map(([, l]) => l);
+        if (missing.length) { msg.textContent = "Required: " + missing.join(", "); return; }
+        decision = { manual: m };
+      } else {
+        decision = { candidate_index: selected };
+      }
+      resolveCheckpoint(it, cp, decision, btn);
+    });
+    card.append(el("div", { class: "actions" }, btn,
+      el("span", { class: "hint", text: "The case resumes automatically and creates the Vector opportunity with this entity." })), msg);
+    return card;
+  }
+
+  async function resolveCheckpoint(it, cp, decision, btn) {
+    const email = requireAnalyst();
+    if (!email) return;
+    btn.disabled = true;
+    try {
+      await postJson(`/cases/${encodeURIComponent(it.case_id)}/checkpoints/${encodeURIComponent(cp.id)}/resolve`,
+        { decision, analyst_email: email });
+      toast("Saved. The case is resuming.");
+      await load();
+    } catch (e) {
+      toast(e.message, "err");
+      btn.disabled = false;
+    }
   }
 
   function renderDoc(it, doc) {
@@ -396,23 +520,6 @@
     } catch (e) {
       toast(e.message, "err");
     } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function advance(it, btn) {
-    const email = requireAnalyst();
-    if (!email) return;
-    if (!confirm(`Clear all ${it.pending_items.length} pending task(s) for ${it.customer_name || it.case_id} and re-run the case?`)) return;
-    btn.disabled = true;
-    try {
-      await postJson(`/cases/${encodeURIComponent(it.case_id)}/advance`, { analyst_email: email });
-      toast("Case resumed.");
-      state.selected = null;
-      document.body.classList.remove("detail-open");
-      await load();
-    } catch (e) {
-      toast(e.message, "err");
       btn.disabled = false;
     }
   }

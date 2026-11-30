@@ -6,9 +6,10 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from .case import CaseStatus, PriorContractData, RenewalCase
+from .checkpoint import Checkpoint, CheckpointStatus, CheckpointType
 from .quote import RenewalQuote
 
 
@@ -43,7 +44,7 @@ class RenewalState(BaseModel):
     case: RenewalCase
     prior_contract: PriorContractData | None = None
     quote: RenewalQuote | None = None
-    analyst_pending_items: list[str] = Field(default_factory=list)
+    checkpoints: list[Checkpoint] = Field(default_factory=list)
     skyvine_request_text: str | None = None
     approval_reason_text: str | None = None
     agreement_draft_id: str | None = None
@@ -53,6 +54,78 @@ class RenewalState(BaseModel):
     shadow_mode: bool = True
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_pending_items(cls, data: Any) -> Any:
+        """Accept ``analyst_pending_items`` (list of strings) from older documents/callers.
+
+        It used to be a stored field; it is now derived from the open checkpoints. When a
+        document has no ``checkpoints`` yet, its strings become generic ``task`` checkpoints.
+        When ``checkpoints`` exist, the key is just the derived copy and is ignored.
+        """
+        if isinstance(data, dict) and "analyst_pending_items" in data:
+            data = dict(data)
+            legacy = data.pop("analyst_pending_items") or []
+            if not data.get("checkpoints") and legacy:
+                data["checkpoints"] = [{"type": CheckpointType.TASK, "title": t} for t in legacy]
+        return data
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def analyst_pending_items(self) -> list[str]:
+        """Titles of open checkpoints. Kept for the Cloud Workflow and older clients."""
+        return [c.title for c in self.checkpoints if c.is_open]
+
+    # ── checkpoints ──────────────────────────────────────────────────────────
+
+    def open_checkpoints(self, type: CheckpointType | None = None) -> list[Checkpoint]:
+        return [c for c in self.checkpoints if c.is_open and (type is None or c.type == type)]
+
+    def find_checkpoint(self, checkpoint_id: str) -> Checkpoint | None:
+        return next((c for c in self.checkpoints if c.id == checkpoint_id), None)
+
+    def add_checkpoint(
+        self,
+        type: CheckpointType,
+        title: str,
+        payload: dict[str, Any] | None = None,
+        key: str = "",
+    ) -> Checkpoint:
+        """Open a checkpoint, or return the one already open for the same (type, key).
+
+        The orchestrator re-runs stages repeatedly while waiting on an analyst; de-duplicating
+        here stops each run from queueing the same task again.
+        """
+        existing = next((c for c in self.open_checkpoints(type) if c.key == key), None)
+        if existing:
+            return existing
+        cp = Checkpoint(type=type, title=title, key=key, payload=payload or {})
+        self.checkpoints.append(cp)
+        self.updated_at = datetime.utcnow()
+        return cp
+
+    def resolve_checkpoint(
+        self, cp: Checkpoint, by: str = "", decision: dict[str, Any] | None = None
+    ) -> None:
+        cp.status = CheckpointStatus.RESOLVED
+        cp.resolved_at = datetime.utcnow()
+        cp.resolved_by = by or None
+        cp.decision = decision
+        self.updated_at = datetime.utcnow()
+
+    def resolve_all_checkpoints(self, by: str = "") -> int:
+        """Bulk-resolve everything open (the legacy ``/advance`` behaviour)."""
+        open_ = self.open_checkpoints()
+        for cp in open_:
+            self.resolve_checkpoint(cp, by)
+        return len(open_)
+
+    def has_resolved(self, type: CheckpointType, key: str | None = None) -> bool:
+        return any(
+            c.status == CheckpointStatus.RESOLVED and c.type == type and (key is None or c.key == key)
+            for c in self.checkpoints
+        )
 
     def add_audit(self, actor: str, action: str, source_ref: str | None = None, **details: Any) -> None:
         self.audit_trail.append(

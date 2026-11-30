@@ -30,6 +30,7 @@ from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.models.case import CaseStatus
+from gws_ssm.models.checkpoint import CheckpointType
 from gws_ssm.models.renewal_state import RenewalStage, RenewalState
 from gws_ssm.services.agreement_drafter import AgreementDrafter
 from gws_ssm.services.approval_tracker import ApprovalTracker
@@ -112,7 +113,11 @@ class RenewalOrchestrator:
         for doc_meta in case.documents:
             if not doc_meta.extracted_fields:
                 logger.info("Case %s: document %s pending OCR", state.case_id, doc_meta.doc_id)
-                state.analyst_pending_items.append(f"Review document: {doc_meta.doc_id}")
+                state.add_checkpoint(
+                    CheckpointType.FIELD_REVIEW,
+                    f"Review document: {doc_meta.doc_id}",
+                    key=doc_meta.doc_id,
+                )
 
         state.stage = RenewalStage.RESEARCH
         state.add_audit("orchestrator", "stage_intake_complete")
@@ -132,9 +137,11 @@ class RenewalOrchestrator:
         state.case.prior_contract = baseline
 
         if baseline.source_conflicts:
-            state.analyst_pending_items.append(
+            state.add_checkpoint(
+                CheckpointType.BASELINE_CONFLICTS,
                 f"Confirm baseline conflicts ({len(baseline.source_conflicts)}): "
-                + "; ".join(baseline.source_conflicts[:3])
+                + "; ".join(baseline.source_conflicts[:3]),
+                payload={"conflicts": list(baseline.source_conflicts)},
             )
 
         state.stage = RenewalStage.PRICING
@@ -145,32 +152,61 @@ class RenewalOrchestrator:
 
     async def _stage_pricing(self, state: RenewalState) -> None:
         # Phase 1: analyst confirms pricing with sales. Orchestrator waits.
-        # The analyst sets state.case.status = CaseStatus.PRICING + approved SKUs
-        # via the cockpit API, then calls /cases/{id}/advance.
-        # Here we just ensure the analyst knows what's needed.
-        if not state.analyst_pending_items:
-            state.analyst_pending_items.append(
+        # Once that checkpoint is resolved the case moves on to the opportunity stage.
+        if state.has_resolved(CheckpointType.PRICING_CONFIRM):
+            state.stage = RenewalStage.OPPORTUNITY
+            state.add_audit("orchestrator", "pricing_confirmed")
+            await self._store.save(state)
+            await self._stage_opportunity(state)
+            return
+
+        if not state.open_checkpoints(CheckpointType.PRICING_CONFIRM):
+            state.add_checkpoint(
+                CheckpointType.PRICING_CONFIRM,
                 "Confirm year-by-year pricing with sales specialist "
-                f"for domain {state.case.domain}"
+                f"for domain {state.case.domain}",
+                payload={"domain": state.case.domain},
             )
-        await self._notify(state, "pricing_pending")
+            await self._notify(state, "pricing_pending")
         await self._store.save(state)
 
     # ── Opportunity ───────────────────────────────────────────────────────────
 
     async def _stage_opportunity(self, state: RenewalState) -> None:
-        entity = await self._entity_resolver.resolve(
-            case_id=state.case_id,
-            domain=state.case.domain,
-            customer_name=state.case.customer_name,
-        )
+        # An analyst's earlier choice (saved by the entity-choice checkpoint) wins over the agent.
+        entity = state.case.metadata.get("entity_resolution")
+        if not entity:
+            if state.open_checkpoints(CheckpointType.ENTITY_CHOICE):
+                return  # still waiting for the analyst; don't call the agent again
 
-        if not entity.get("auto_resolved"):
-            state.analyst_pending_items.append(
-                entity.get("analyst_question", "Choose the legal entity and primary contact.")
+            entity = await self._entity_resolver.resolve(
+                case_id=state.case_id,
+                domain=state.case.domain,
+                customer_name=state.case.customer_name,
             )
-            await self._store.save(state)
-            return  # wait for analyst choice
+
+            if not entity.get("auto_resolved"):
+                question = entity.get("analyst_question") or "Choose the legal entity and primary contact."
+                state.add_checkpoint(
+                    CheckpointType.ENTITY_CHOICE,
+                    question,
+                    payload={
+                        "question": question,
+                        "reasoning": entity.get("reasoning", ""),
+                        "candidates": [c for c in entity.get("candidates") or [] if isinstance(c, dict)],
+                        "proposal": {
+                            k: entity[k]
+                            for k in ("legal_entity_id", "legal_entity_name", "contact_id",
+                                      "contact_name", "billing_account_id", "ppid")
+                            if entity.get(k)
+                        },
+                    },
+                )
+                await self._store.save(state)
+                return  # wait for analyst choice
+
+            # Persist the resolution: the quote builder reads it from case metadata.
+            state.case.metadata["entity_resolution"] = entity
 
         opp_id = await self._stage_automator.create_opportunity(state, entity)
         state.case.opportunity_id = opp_id
@@ -183,7 +219,7 @@ class RenewalOrchestrator:
     async def _stage_quote(self, state: RenewalState) -> None:
         approved_skus: list[dict[str, Any]] = state.case.metadata.get("approved_skus", [])
         if not approved_skus:
-            state.analyst_pending_items.append("Provide Skyvine-approved SKU pricing.")
+            state.add_checkpoint(CheckpointType.SKYVINE_PRICING, "Provide Skyvine-approved SKU pricing.")
             await self._store.save(state)
             return
 
@@ -217,10 +253,7 @@ class RenewalOrchestrator:
             approved_skus=approved_skus,
         )
 
-        if not validation.passed:
-            state.analyst_pending_items.extend(
-                [f"[{i['code']}] {i['message']}" for i in validation.issues]
-            )
+        issues = [f"[{i['code']}] {i['message']}" for i in validation.issues] if not validation.passed else []
 
         case_summary = {
             "domain": state.case.domain,
@@ -235,7 +268,12 @@ class RenewalOrchestrator:
         state.approval_reason_text = approval_text
 
         # Analyst must review before submit; mark pending
-        state.analyst_pending_items.append("Review and submit the quote in Vector.")
+        state.add_checkpoint(
+            CheckpointType.QUOTE_REVIEW,
+            "Review and submit the quote in Vector."
+            + (f" ({len(issues)} validation issue{'s' if len(issues) != 1 else ''})" if issues else ""),
+            payload={"issues": issues, "approval_reason": approval_text},
+        )
         await self._notify(state, "quote_pending")
         await self._store.save(state)
 
@@ -275,11 +313,17 @@ class RenewalOrchestrator:
 
         if result.get("status") == "drafted":
             state.agreement_draft_id = result.get("agreement_id")
-            state.analyst_pending_items.append("Review and confirm the legal agreement draft with the customer.")
+            state.add_checkpoint(
+                CheckpointType.AGREEMENT_REVIEW,
+                "Review and confirm the legal agreement draft with the customer.",
+                payload={"agreement_id": result.get("agreement_id")},
+            )
         elif result.get("status") == "escalated_to_dpo":
-            state.analyst_pending_items.append("Custom contract terms — escalated to DPO/DSS for clause options.")
+            state.add_checkpoint(
+                CheckpointType.TASK, "Custom contract terms — escalated to DPO/DSS for clause options."
+            )
         elif result.get("status") == "partner_notified":
-            state.analyst_pending_items.append("Reseller deal — partner has been notified.")
+            state.add_checkpoint(CheckpointType.TASK, "Reseller deal — partner has been notified.")
 
         state.stage = RenewalStage.CLOSE
         await self._store.save(state)
@@ -306,7 +350,11 @@ class RenewalOrchestrator:
                     },
                 )
                 logger.info("Close-out draft for analyst: %s", close_msg)
-                state.analyst_pending_items.append("Post close-out update and close the Vector case.")
+                state.add_checkpoint(
+                    CheckpointType.CLOSE_OUT,
+                    "Post close-out update and close the Vector case.",
+                    payload={"draft_message": close_msg},
+                )
 
                 state.stage = RenewalStage.DONE
                 state.case.status = CaseStatus.CLOSED

@@ -7,40 +7,65 @@ Google ADK agents, Gemini, and GCP services. See [`main.py`](main.py) for the HT
 This README covers the **analyst review queue** screen and the **RAG pipeline** used by the
 Document Intake Agent.
 
-## Analyst review queue
+## Human checkpoints and the analyst review queue
+
+Everything the orchestrator needs a person for is a **typed checkpoint**
+([`models/checkpoint.py`](src/gws_ssm/models/checkpoint.py)) stored on the case: a type, a title,
+a `payload` with the data a screen needs, and, once answered, the analyst's `decision`.
+
+| Type | Raised when | Screen |
+|---|---|---|
+| `field_review` | A document has doubtful extracted fields (key = document) | Built: editable fields table |
+| `entity_choice` | The Entity Resolver can't pick one legal entity / contact | Built: candidate picker + manual entry |
+| `baseline_conflicts`, `pricing_confirm`, `skyvine_pricing`, `quote_review`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
+
+Resolving a checkpoint records the decision, adds an audit entry, and **re-runs the case**, so the
+orchestrator picks up where it waited. Adding the same checkpoint again while one is open does
+nothing, so repeated orchestrator runs don't pile up duplicates.
+`RenewalState.analyst_pending_items` is now derived from the open checkpoints (the Cloud Workflow
+still reads it); older Firestore documents that only have that list of strings load as `task`
+checkpoints.
+
+### Review screen
 
 Open `/review` on the running service (e.g. `http://localhost:8080/review`). Deep-link to a case
 with `/review#case=<case_id>`.
 
-The screen lists every non-terminal case that has pending analyst tasks or doubtful extracted
-fields, longest-waiting first, with search and an "only doubtful fields" filter. For a selected
-case it shows the pending tasks, and for each document an editable table of its doubtful
-fields:
+The screen lists every non-terminal case with open checkpoints or doubtful extracted fields,
+longest-waiting first, with search and an "only doubtful fields" filter.
+
+**Doubtful fields** — an editable table per document:
 
 - **Unchanged value** → confirmed as extracted.
 - **Edited value** → saved as a correction (numbers stay numbers; objects/lists are edited as JSON).
 - **Field not found in the document** → enter a value; if left empty it stays in the queue.
 
-"Save review" writes the decisions to the case, removes the resolved fields from
-`doubtful_fields`, drops that document's automatic "Review ..." task once nothing is left, and
-adds an audit entry. "Mark resolved & continue case" calls the existing
-`POST /cases/{id}/advance` and is enabled only when no doubtful fields remain.
+When a document has no doubtful fields left, its checkpoint resolves and, if no document anywhere
+on the case still has doubtful fields, the case is re-run.
+
+**Entity choice** — the agent's candidates (legal entity, contact, billing account, PPID, last
+close date) as radio options, plus "Enter manually". A candidate without a legal entity ID or
+contact ID can't be picked. The choice is saved to `case.metadata["entity_resolution"]`, which the
+orchestrator uses to create the Vector opportunity and the quote builder reads later; the agent is
+not asked again.
 
 | Route | Purpose |
 |---|---|
 | `GET /review` | The screen ([`static/review.html`](src/gws_ssm/static/review.html), no build step, no external assets) |
-| `GET /review/queue` | Cases waiting on an analyst, oldest first |
+| `GET /review/queue` | Cases waiting on an analyst, oldest first, with their open checkpoints |
 | `POST /cases/{id}/documents/review` | Body: `doc_id`, `corrections` (`field → value`), `confirmed` (field list), `analyst_email` |
+| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. 404 unknown, 409 already resolved, 422 invalid |
+| `POST /cases/{id}/advance` | Unchanged: bulk-resolves **all** open checkpoints and re-runs (for Cloud Workflows / old clients) |
 
 Code: [`review.py`](src/gws_ssm/review.py). Notes:
 
 - The analyst email is typed into the screen and recorded in the audit trail; it is **not
   verified**. Put the service behind Cloud Run IAM / IAP if the queue must be access-controlled.
-- "Continue" clears **all** pending tasks on the case (existing `advance` behaviour), including
-  non-document ones. The screen warns about this before it asks for confirmation.
-- Extracted text is untrusted (it comes from OCR); the page renders it only as text.
+- Extracted and agent-generated text is untrusted; the page renders it only as text.
 - Saving loads and rewrites the whole case document, as `advance` does, so a save that overlaps
   an orchestrator run on the same case can overwrite the other's changes.
+- Resolving `skyvine_pricing` with "Mark done" does not supply the approved SKUs the quote stage
+  needs, so the checkpoint reappears on the next run until that screen exists.
 - The queue endpoint reads all non-terminal cases and filters in memory; fine for hundreds of
   cases, revisit if volume grows.
 

@@ -1,25 +1,39 @@
 """Analyst review queue: API + screen.
 
 Routes (mounted by ``main.py``):
-  GET  /review                       the review queue screen (static HTML)
-  GET  /review/queue                 cases waiting on an analyst, oldest first
-  POST /cases/{id}/documents/review  confirm / correct a document's doubtful fields
+  GET  /review                                       the review queue screen (static HTML)
+  GET  /review/queue                                 cases waiting on an analyst, oldest first
+  POST /cases/{id}/documents/review                  confirm / correct a document's doubtful fields
+  POST /cases/{id}/checkpoints/{checkpoint_id}/resolve   answer one human checkpoint
 
-Continuing a case after review reuses the existing ``POST /cases/{id}/advance``.
+Each open checkpoint (see ``models/checkpoint.py``) is one thing the analyst must do. Resolving
+one records the decision, then re-runs the orchestrator so the case moves on.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from gws_ssm.models.checkpoint import Checkpoint, CheckpointType
 from gws_ssm.models.renewal_state import RenewalState
 
 _PAGE = Path(__file__).parent / "static" / "review.html"
+
+ENTITY_FIELDS = (
+    "legal_entity_id",
+    "legal_entity_name",
+    "contact_id",
+    "contact_name",
+    "billing_account_id",
+    "ppid",
+)
+ENTITY_REQUIRED = ("legal_entity_id", "contact_id")
 
 
 class _Store(Protocol):
@@ -28,10 +42,23 @@ class _Store(Protocol):
     async def list_with_pending(self) -> list[RenewalState]: ...
 
 
+class CheckpointNotOpen(ValueError):
+    """The checkpoint was already resolved (maps to HTTP 409)."""
+
+
 def needs_review(state: RenewalState) -> bool:
-    return bool(state.analyst_pending_items) or any(
-        d.doubtful_fields for d in state.case.documents
-    )
+    return bool(state.open_checkpoints()) or any(d.doubtful_fields for d in state.case.documents)
+
+
+def _checkpoint_dict(cp: Checkpoint) -> dict[str, Any]:
+    return {
+        "id": cp.id,
+        "type": str(cp.type),
+        "title": cp.title,
+        "key": cp.key,
+        "payload": cp.payload,
+        "created_at": cp.created_at.isoformat(),
+    }
 
 
 def queue_item(state: RenewalState) -> dict[str, Any]:
@@ -60,9 +87,13 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
         "vector_case_url": state.case.vector_case_url,
         "updated_at": state.updated_at.isoformat(),
         "pending_items": list(state.analyst_pending_items),
+        "checkpoints": [_checkpoint_dict(c) for c in state.open_checkpoints()],
         "doubtful_count": sum(len(d.doubtful_fields) for d in state.case.documents),
         "documents": docs,
     }
+
+
+# ── Field review ──────────────────────────────────────────────────────────────
 
 
 class ReviewPayload(BaseModel):
@@ -77,8 +108,8 @@ def apply_review(state: RenewalState, payload: ReviewPayload) -> dict[str, Any]:
 
     Only fields currently flagged as doubtful can be reviewed. A field in ``corrections``
     gets the new value; a field in ``confirmed`` keeps what was extracted. Both are removed
-    from ``doubtful_fields``. When a document has no doubtful fields left, the automatic
-    "Review ..." pending item that names it is dropped.
+    from ``doubtful_fields``. When a document has no doubtful fields left, its field-review
+    checkpoint is resolved.
     """
     doc = next((d for d in state.case.documents if d.doc_id == payload.doc_id), None)
     if doc is None:
@@ -96,11 +127,12 @@ def apply_review(state: RenewalState, payload: ReviewPayload) -> dict[str, Any]:
     doc.doubtful_fields = [f for f in doc.doubtful_fields if f not in decided]
 
     if not doc.doubtful_fields:
-        state.analyst_pending_items = [
-            item
-            for item in state.analyst_pending_items
-            if not (item.startswith("Review") and doc.doc_id in item)
-        ]
+        for cp in state.open_checkpoints():
+            is_field_review = cp.type == CheckpointType.FIELD_REVIEW and cp.key == doc.doc_id
+            # Tasks migrated from the old string list are matched by their wording.
+            is_legacy = cp.type == CheckpointType.TASK and cp.title.startswith("Review") and doc.doc_id in cp.title
+            if is_field_review or is_legacy:
+                state.resolve_checkpoint(cp, payload.analyst_email, {"via": "field_review"})
 
     state.add_audit(
         "analyst",
@@ -114,7 +146,95 @@ def apply_review(state: RenewalState, payload: ReviewPayload) -> dict[str, Any]:
     return {"doc_id": doc.doc_id, "remaining_doubtful": list(doc.doubtful_fields)}
 
 
-def build_router(store: _Store) -> APIRouter:
+# ── Checkpoint decisions ──────────────────────────────────────────────────────
+
+
+class ResolvePayload(BaseModel):
+    decision: dict[str, Any] = Field(default_factory=dict)
+    analyst_email: str = ""
+
+
+def _clean(value: Any) -> str:
+    return str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+
+
+def _decide_entity(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Validate an entity choice and store it where the orchestrator and quote builder read it.
+
+    ``decision`` is either ``{"candidate_index": n}`` (pick one of the agent's candidates) or
+    ``{"manual": {...}}`` (analyst enters the IDs). Only known entity fields are kept.
+    """
+    if "candidate_index" in decision:
+        candidates = cp.payload.get("candidates") or []
+        idx = decision["candidate_index"]
+        if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(candidates):
+            raise ValueError(f"candidate_index must be 0..{len(candidates) - 1}")
+        source, mode = candidates[idx], "candidate"
+    elif isinstance(decision.get("manual"), dict):
+        source, mode = decision["manual"], "manual"
+    else:
+        raise ValueError("Send either candidate_index or manual")
+
+    chosen = {k: v for k in ENTITY_FIELDS if (v := _clean(source.get(k)))}
+    missing = [k for k in ENTITY_REQUIRED if k not in chosen]
+    if missing:
+        hint = " (enter it manually)" if mode == "candidate" else ""
+        raise ValueError(f"Missing required field(s): {', '.join(missing)}{hint}")
+
+    state.case.metadata["entity_resolution"] = {**chosen, "auto_resolved": True, "source": "analyst"}
+    out: dict[str, Any] = {"mode": mode, "entity": chosen}
+    if mode == "candidate":
+        out["candidate_index"] = decision["candidate_index"]
+    return out
+
+
+_DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
+    CheckpointType.ENTITY_CHOICE: _decide_entity,
+}
+
+
+def apply_checkpoint_decision(
+    state: RenewalState, checkpoint_id: str, decision: dict[str, Any], by: str = ""
+) -> Checkpoint:
+    """Validate and record the analyst's answer to one checkpoint. Mutates ``state``.
+
+    Types without a dedicated decision handler are simply acknowledged. Nothing is changed when
+    validation fails.
+    """
+    cp = state.find_checkpoint(checkpoint_id)
+    if cp is None:
+        raise KeyError(f"Checkpoint {checkpoint_id!r} not found on case {state.case_id}")
+    if not cp.is_open:
+        raise CheckpointNotOpen(f"Checkpoint {checkpoint_id!r} is already resolved")
+
+    if cp.type == CheckpointType.FIELD_REVIEW:
+        doc = next((d for d in state.case.documents if d.doc_id == cp.key), None)
+        if doc is not None and doc.doubtful_fields:
+            raise ValueError("Resolve this by reviewing the document's doubtful fields")
+
+    handler = _DECISIONS.get(cp.type)
+    recorded = handler(state, cp, decision) if handler else dict(decision)
+
+    state.resolve_checkpoint(cp, by, recorded)
+    state.add_audit(
+        "analyst",
+        "checkpoint_resolved",
+        source_ref=cp.id,
+        by=by,
+        checkpoint_type=str(cp.type),
+        key=cp.key,
+    )
+    return cp
+
+
+# ── Router ────────────────────────────────────────────────────────────────────
+
+
+def build_router(
+    store: _Store,
+    run_case: Callable[[str], Awaitable[None]] | None = None,
+) -> APIRouter:
+    """``run_case`` is called in the background after a decision so the case moves on."""
     router = APIRouter()
 
     @router.get("/review", include_in_schema=False)
@@ -128,7 +248,9 @@ def build_router(store: _Store) -> APIRouter:
         return {"count": len(states), "items": [queue_item(s) for s in states]}
 
     @router.post("/cases/{case_id}/documents/review")
-    async def review_document(case_id: str, payload: ReviewPayload) -> dict[str, Any]:
+    async def review_document(
+        case_id: str, payload: ReviewPayload, background_tasks: BackgroundTasks
+    ) -> dict[str, Any]:
         state = await store.load(case_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
@@ -139,6 +261,33 @@ def build_router(store: _Store) -> APIRouter:
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
         await store.save(state)
+        if run_case and not any(d.doubtful_fields for d in state.case.documents):
+            background_tasks.add_task(run_case, case_id)  # nothing left to review: move on
         return {"case_id": case_id, **result, "pending_items": state.analyst_pending_items}
+
+    @router.post("/cases/{case_id}/checkpoints/{checkpoint_id}/resolve")
+    async def resolve_checkpoint(
+        case_id: str, checkpoint_id: str, payload: ResolvePayload, background_tasks: BackgroundTasks
+    ) -> dict[str, Any]:
+        state = await store.load(case_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+        try:
+            cp = apply_checkpoint_decision(state, checkpoint_id, payload.decision, payload.analyst_email)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e.args[0])) from e
+        except CheckpointNotOpen as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
+        await store.save(state)
+        if run_case:
+            background_tasks.add_task(run_case, case_id)
+        return {
+            "case_id": case_id,
+            "checkpoint_id": cp.id,
+            "status": str(cp.status),
+            "pending_items": state.analyst_pending_items,
+        }
 
     return router

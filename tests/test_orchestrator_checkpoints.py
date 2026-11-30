@@ -1,0 +1,208 @@
+"""Orchestrator behaviour around human checkpoints (pricing and entity choice).
+
+The orchestrator imports every agent and service, which need google-adk, Document AI and other
+cloud SDKs. They are replaced with stubs here so the real orchestrator code runs against fakes.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+import gws_ssm
+from gws_ssm.models.case import RenewalCase
+from gws_ssm.models.checkpoint import CheckpointType
+from gws_ssm.models.renewal_state import RenewalStage, RenewalState
+from gws_ssm.review import apply_checkpoint_decision
+
+SRC = Path(gws_ssm.__file__).parent
+
+STUBBED_MODULES = [
+    "gws_ssm.agents.approval_drafter", "gws_ssm.agents.document_intake",
+    "gws_ssm.agents.entity_resolver", "gws_ssm.agents.reconciliation",
+    "gws_ssm.agents.sales_comms", "gws_ssm.connectors.workspace",
+    "gws_ssm.infra.bigquery", "gws_ssm.infra.firestore",
+    "gws_ssm.services.agreement_drafter", "gws_ssm.services.approval_tracker",
+    "gws_ssm.services.booking_monitor", "gws_ssm.services.contract_fetcher",
+    "gws_ssm.services.quote_builder", "gws_ssm.services.quote_validator",
+    "gws_ssm.services.skyvine_filler", "gws_ssm.services.stage_automator",
+]
+STUBBED_PACKAGES = ["agents", "connectors", "infra", "services"]
+
+CANDIDATES = [
+    {"legal_entity_id": "LE1", "legal_entity_name": "Acme Inc", "contact_id": "C1"},
+    {"legal_entity_id": "LE2", "legal_entity_name": "Acme GmbH", "contact_id": "C2"},
+]
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.saves = 0
+
+    async def save(self, state) -> None:
+        self.saves += 1
+
+    async def load(self, case_id):  # pragma: no cover - not used
+        return None
+
+
+class FakeResolver:
+    def __init__(self, result: dict) -> None:
+        self.result, self.calls = result, 0
+
+    async def resolve(self, **kw):
+        self.calls += 1
+        return self.result
+
+
+class FakeAutomator:
+    def __init__(self) -> None:
+        self.received: list[dict] = []
+
+    async def create_opportunity(self, state, entity):
+        self.received.append(entity)
+        return "OPP-1"
+
+
+@pytest.fixture
+def orch(monkeypatch):
+    for name in STUBBED_PACKAGES:
+        pkg = types.ModuleType(f"gws_ssm.{name}")
+        pkg.__path__ = [str(SRC / name)]  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, f"gws_ssm.{name}", pkg)
+    for name in STUBBED_MODULES:
+        monkeypatch.setitem(sys.modules, name, MagicMock())
+    for name in ("gws_ssm.orchestrator", "gws_ssm.orchestrator.renewal_orchestrator"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    module = importlib.import_module("gws_ssm.orchestrator.renewal_orchestrator")
+
+    def make(resolver_result: dict | None = None):
+        o = module.RenewalOrchestrator.__new__(module.RenewalOrchestrator)
+        o._store = FakeStore()
+        o._entity_resolver = FakeResolver(resolver_result or {})
+        o._stage_automator = FakeAutomator()
+        o._sales_comms = MagicMock()
+        o._workspace = MagicMock()
+        return o
+
+    return make
+
+
+def state_at(stage: RenewalStage) -> RenewalState:
+    return RenewalState(
+        case_id="c1",
+        stage=stage,
+        case=RenewalCase(case_id="c1", domain="acme.com", customer_name="Acme"),
+    )
+
+
+# ── opportunity / entity choice ──────────────────────────────────────────────
+
+AMBIGUOUS = {
+    "auto_resolved": False,
+    "analyst_question": "Which entity?\n1. Acme Inc\n2. Acme GmbH",
+    "reasoning": "Two entities on past deals",
+    "candidates": CANDIDATES + ["not a dict"],
+    "legal_entity_id": "LE1",
+}
+
+
+async def test_ambiguous_entity_opens_a_checkpoint_with_the_candidates(orch):
+    o, s = orch(AMBIGUOUS), state_at(RenewalStage.OPPORTUNITY)
+    await o._stage_opportunity(s)
+
+    (cp,) = s.open_checkpoints(CheckpointType.ENTITY_CHOICE)
+    assert cp.title.startswith("Which entity?")
+    assert cp.payload["candidates"] == CANDIDATES  # non-dict junk filtered out
+    assert cp.payload["reasoning"] == "Two entities on past deals"
+    assert cp.payload["proposal"] == {"legal_entity_id": "LE1"}
+    assert s.stage == RenewalStage.OPPORTUNITY
+    assert o._stage_automator.received == []
+
+
+async def test_rerun_while_waiting_does_not_call_the_agent_or_duplicate(orch):
+    o, s = orch(AMBIGUOUS), state_at(RenewalStage.OPPORTUNITY)
+    await o._stage_opportunity(s)
+    await o._stage_opportunity(s)
+    await o._stage_opportunity(s)
+
+    assert o._entity_resolver.calls == 1
+    assert len(s.open_checkpoints(CheckpointType.ENTITY_CHOICE)) == 1
+
+
+async def test_analysts_choice_is_used_and_not_asked_again(orch):
+    # Regression: the choice used to be discarded, so the agent re-asked forever.
+    o, s = orch(AMBIGUOUS), state_at(RenewalStage.OPPORTUNITY)
+    await o._stage_opportunity(s)
+    (cp,) = s.open_checkpoints(CheckpointType.ENTITY_CHOICE)
+
+    apply_checkpoint_decision(s, cp.id, {"candidate_index": 1}, "a@x.com")
+    await o._stage_opportunity(s)
+
+    (entity,) = o._stage_automator.received
+    assert entity["legal_entity_id"] == "LE2" and entity["source"] == "analyst"
+    assert o._entity_resolver.calls == 1  # agent was not consulted again
+    assert s.case.opportunity_id == "OPP-1"
+    assert s.stage == RenewalStage.QUOTE
+    assert s.open_checkpoints() == []
+
+
+async def test_auto_resolved_entity_is_saved_for_the_quote_builder(orch):
+    # Regression: the quote builder reads case.metadata["entity_resolution"], which nothing wrote.
+    resolved = {"auto_resolved": True, "legal_entity_id": "LE1", "contact_id": "C1", "ppid": "P1"}
+    o, s = orch(resolved), state_at(RenewalStage.OPPORTUNITY)
+    await o._stage_opportunity(s)
+
+    assert s.case.metadata["entity_resolution"] == resolved
+    assert o._stage_automator.received == [resolved]
+    assert s.stage == RenewalStage.QUOTE
+
+
+async def test_missing_question_falls_back_to_a_default_title(orch):
+    o, s = orch({"auto_resolved": False}), state_at(RenewalStage.OPPORTUNITY)
+    await o._stage_opportunity(s)
+    (cp,) = s.open_checkpoints(CheckpointType.ENTITY_CHOICE)
+    assert cp.title == "Choose the legal entity and primary contact."
+    assert cp.payload["candidates"] == []
+
+
+# ── pricing ──────────────────────────────────────────────────────────────────
+
+async def test_pricing_opens_one_checkpoint_however_often_it_runs(orch):
+    o, s = orch(), state_at(RenewalStage.PRICING)
+    for _ in range(3):
+        await o._stage_pricing(s)
+    assert len(s.open_checkpoints(CheckpointType.PRICING_CONFIRM)) == 1
+    assert s.stage == RenewalStage.PRICING
+
+
+async def test_resolved_pricing_moves_the_case_on_to_the_opportunity_stage(orch):
+    # Regression: nothing ever moved a case out of PRICING.
+    o, s = orch({"auto_resolved": True, "legal_entity_id": "LE1", "contact_id": "C1"}), state_at(RenewalStage.PRICING)
+    await o._stage_pricing(s)
+    (cp,) = s.open_checkpoints(CheckpointType.PRICING_CONFIRM)
+
+    apply_checkpoint_decision(s, cp.id, {}, "a@x.com")
+    await o._stage_pricing(s)
+
+    assert s.stage == RenewalStage.QUOTE  # pricing -> opportunity -> (auto-resolved) quote
+    assert s.case.opportunity_id == "OPP-1"
+    assert len(s.open_checkpoints(CheckpointType.PRICING_CONFIRM)) == 0
+    assert any(a.action == "pricing_confirmed" for a in s.audit_trail)
+
+
+async def test_pricing_waits_when_another_checkpoint_is_open(orch):
+    o, s = orch(), state_at(RenewalStage.PRICING)
+    s.add_checkpoint(CheckpointType.BASELINE_CONFLICTS, "Confirm baseline conflicts")
+    await o._stage_pricing(s)
+    # Both the baseline conflict and the pricing confirmation are outstanding.
+    assert {c.type for c in s.open_checkpoints()} == {
+        CheckpointType.BASELINE_CONFLICTS, CheckpointType.PRICING_CONFIRM,
+    }

@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from gws_ssm.config import get_settings
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
+from gws_ssm.models.checkpoint import CheckpointType
 from gws_ssm.review import build_router
 from gws_ssm.services.opportunity_scanner import OpportunityScanner
 
@@ -47,7 +48,7 @@ _scanner = OpportunityScanner()
 _orchestrator = RenewalOrchestrator()
 _store = StateStore()
 
-app.include_router(build_router(_store))
+app.include_router(build_router(_store, run_case=_orchestrator.run))
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
@@ -91,12 +92,16 @@ async def advance_case(
     payload: AdvancePayload,
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
-    """Analyst resolves a human checkpoint; orchestrator continues."""
+    """Bulk-resolve every open checkpoint and continue (used by Cloud Workflows / legacy clients).
+
+    The review screen resolves one checkpoint at a time instead:
+    POST /cases/{id}/checkpoints/{checkpoint_id}/resolve.
+    """
     state = await _store.load(case_id)
     if state is None:
         raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
 
-    state.analyst_pending_items.clear()
+    state.resolve_all_checkpoints(by=payload.analyst_email)
     if payload.resolution:
         state.case.metadata.update(payload.resolution)
     state.add_audit("analyst", "checkpoint_resolved", details={"by": payload.analyst_email})
@@ -137,8 +142,10 @@ async def ingest_document(case_id: str, payload: DocumentPayload) -> dict[str, A
     )
     state.case.documents.append(doc)
     if doc.doubtful_fields:
-        state.analyst_pending_items.append(
-            f"Review {len(doc.doubtful_fields)} doubtful field(s) in {payload.filename}"
+        state.add_checkpoint(
+            CheckpointType.FIELD_REVIEW,
+            f"Review {len(doc.doubtful_fields)} doubtful field(s) in {payload.filename}",
+            key=payload.filename,
         )
     await _store.save(state)
     return {
