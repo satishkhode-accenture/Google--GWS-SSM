@@ -217,6 +217,11 @@ class RenewalOrchestrator:
     # ── Quote ─────────────────────────────────────────────────────────────────
 
     async def _stage_quote(self, state: RenewalState) -> None:
+        if state.open_checkpoints(CheckpointType.QUOTE_REVIEW):
+            # Already built and waiting for the analyst. Re-running would refill the Skyvine
+            # request and, outside shadow mode, create another quote in Vector.
+            return
+
         approved_skus: list[dict[str, Any]] = state.case.metadata.get("approved_skus", [])
         if not approved_skus:
             state.add_checkpoint(CheckpointType.SKYVINE_PRICING, "Provide Skyvine-approved SKU pricing.")
@@ -246,6 +251,8 @@ class RenewalOrchestrator:
             shadow_mode=state.shadow_mode,
         )
         state.quote = quote_placeholder
+        if quote_placeholder.quote_id:
+            state.case.quote_id = quote_placeholder.quote_id  # later stages look it up here
 
         validation = await self._quote_validator.validate(
             case_id=state.case_id,
@@ -253,7 +260,14 @@ class RenewalOrchestrator:
             approved_skus=approved_skus,
         )
 
-        issues = [f"[{i['code']}] {i['message']}" for i in validation.issues] if not validation.passed else []
+        issues = (
+            [
+                {"code": i["code"], "message": i["message"], "route": i.get("route", "")}
+                for i in validation.issues
+            ]
+            if not validation.passed
+            else []
+        )
 
         case_summary = {
             "domain": state.case.domain,
@@ -272,7 +286,11 @@ class RenewalOrchestrator:
             CheckpointType.QUOTE_REVIEW,
             "Review and submit the quote in Vector."
             + (f" ({len(issues)} validation issue{'s' if len(issues) != 1 else ''})" if issues else ""),
-            payload={"issues": issues, "approval_reason": approval_text},
+            payload={
+                "issues": issues,
+                "explanation": (validation.explanations or {}).get("combined", ""),
+                "approval_reason": approval_text,
+            },
         )
         await self._notify(state, "quote_pending")
         await self._store.save(state)

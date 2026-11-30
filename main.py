@@ -21,6 +21,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from gws_ssm.config import get_settings
+from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
 from gws_ssm.models.checkpoint import CheckpointType
@@ -48,7 +49,9 @@ _scanner = OpportunityScanner()
 _orchestrator = RenewalOrchestrator()
 _store = StateStore()
 
-app.include_router(build_router(_store, run_case=_orchestrator.run))
+app.include_router(
+    build_router(_store, run_case=_orchestrator.run, submit_quote=VectorConnector().submit_quote)
+)
 
 
 # ── Health ────────────────────────────────────────────────────────────────────

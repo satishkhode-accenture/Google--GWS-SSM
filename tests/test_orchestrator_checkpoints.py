@@ -206,3 +206,100 @@ async def test_pricing_waits_when_another_checkpoint_is_open(orch):
     assert {c.type for c in s.open_checkpoints()} == {
         CheckpointType.BASELINE_CONFLICTS, CheckpointType.PRICING_CONFIRM,
     }
+
+
+# ── quote ────────────────────────────────────────────────────────────────────
+
+class Counter:
+    """Async callable returning a fixed value and counting calls."""
+
+    def __init__(self, result) -> None:
+        self.result, self.calls = result, 0
+
+    async def __call__(self, *a, **kw):
+        self.calls += 1
+        return self.result
+
+
+def wire_quote_stage(o, *, quote_id="Q-9", issues=None):
+    from gws_ssm.models.quote import RenewalQuote
+
+    quote = RenewalQuote(quote_id=quote_id, opportunity_id="OPP-1", domain="acme.com")
+    validation = SimpleNamespace(
+        passed=not issues,
+        issues=issues or [],
+        explanations={"combined": "Attach the entitlement."} if issues else {},
+    )
+    o._skyvine_filler = SimpleNamespace(fill=Counter({"text": "skyvine text", "request_id": "SV-1"}))
+    o._quote_builder = SimpleNamespace(build=Counter(quote))
+    o._quote_validator = SimpleNamespace(validate=Counter(validation))
+    o._approval_drafter = SimpleNamespace(draft_approval_reason=Counter("Drafted reason."))
+    return quote
+
+
+def quote_state() -> RenewalState:
+    s = state_at(RenewalStage.QUOTE)
+    s.case.metadata["approved_skus"] = [{"sku_id": "GWS-BS", "quantity": 5}]
+    return s
+
+
+async def test_quote_stage_hands_the_analyst_everything_the_screen_needs(orch):
+    o, s = orch(), quote_state()
+    issues = [{"code": "MISSING_ENTITLEMENT", "message": "No entitlement.", "route": "cpq_bug", "details": {}}]
+    quote = wire_quote_stage(o, issues=issues)
+
+    await o._stage_quote(s)
+
+    assert s.quote is quote
+    assert s.case.quote_id == "Q-9"  # later stages (approval, agreement, close) look it up here
+    (cp,) = s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+    assert "1 validation issue" in cp.title
+    assert cp.payload == {
+        "issues": [{"code": "MISSING_ENTITLEMENT", "message": "No entitlement.", "route": "cpq_bug"}],
+        "explanation": "Attach the entitlement.",
+        "approval_reason": "Drafted reason.",
+    }
+    assert s.approval_reason_text == "Drafted reason."
+
+
+async def test_quote_stage_without_issues_or_a_vector_quote(orch):
+    o, s = orch(), quote_state()
+    wire_quote_stage(o, quote_id=None)  # shadow mode: nothing created in Vector
+    await o._stage_quote(s)
+
+    assert s.case.quote_id is None
+    (cp,) = s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+    assert cp.title == "Review and submit the quote in Vector."
+    assert cp.payload["issues"] == []
+
+
+async def test_rerun_while_waiting_does_not_rebuild_or_recreate_the_quote(orch):
+    # Regression: every run refilled Skyvine and, outside shadow mode, created another Vector quote.
+    o, s = orch(), quote_state()
+    wire_quote_stage(o)
+    for _ in range(3):
+        await o._stage_quote(s)
+
+    assert o._quote_builder.build.calls == 1
+    assert o._skyvine_filler.fill.calls == 1
+    assert len(s.open_checkpoints(CheckpointType.QUOTE_REVIEW)) == 1
+
+
+async def test_sent_back_quote_is_rebuilt_only_after_new_pricing(orch):
+    from gws_ssm.review import apply_checkpoint_decision
+
+    o, s = orch(), quote_state()
+    wire_quote_stage(o)
+    await o._stage_quote(s)
+    (cp,) = s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+
+    apply_checkpoint_decision(s, cp.id, {"action": "send_back", "note": "Wrong discount"}, "a@x.com")
+    await o._stage_quote(s)
+
+    assert o._quote_builder.build.calls == 1  # no pricing -> asks for it instead of rebuilding
+    assert [c.type for c in s.open_checkpoints()] == [CheckpointType.SKYVINE_PRICING]
+
+    s.case.metadata["approved_skus"] = [{"sku_id": "GWS-BS", "quantity": 7}]  # pricing supplied again
+    await o._stage_quote(s)
+    assert o._quote_builder.build.calls == 2
+    assert s.open_checkpoints(CheckpointType.QUOTE_REVIEW)

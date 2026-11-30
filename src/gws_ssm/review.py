@@ -12,6 +12,7 @@ one records the decision, then re-runs the orchestrator so the case moves on.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,8 +21,11 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from gws_ssm.models.case import CaseStatus
 from gws_ssm.models.checkpoint import Checkpoint, CheckpointType
-from gws_ssm.models.renewal_state import RenewalState
+from gws_ssm.models.renewal_state import RenewalStage, RenewalState
+
+logger = logging.getLogger(__name__)
 
 _PAGE = Path(__file__).parent / "static" / "review.html"
 
@@ -61,6 +65,44 @@ def _checkpoint_dict(cp: Checkpoint) -> dict[str, Any]:
     }
 
 
+def quote_view(state: RenewalState) -> dict[str, Any] | None:
+    """The built quote, flattened for the quote-review screen."""
+    q = state.quote
+    if q is None:
+        return None
+    return {
+        "quote_id": q.quote_id,
+        "domain": q.domain,
+        "operation_type": str(q.operation_type),
+        "channel": q.channel,
+        "start_date": q.start_date.isoformat() if q.start_date else None,
+        "end_date": q.end_date.isoformat() if q.end_date else None,
+        "term_months": q.term_months,
+        "billing_frequency": q.billing_frequency,
+        "legal_entity_id": q.legal_entity_id,
+        "legal_entity_name": q.legal_entity_name,
+        "billing_account_id": q.billing_account_id,
+        "contact_id": q.contact_id,
+        "partner_margin": q.partner_margin,
+        "total_value": q.total_value,
+        "lines": [
+            {
+                "sku_id": ln.sku_id,
+                "sku_name": ln.sku_name,
+                "operation_type": str(ln.operation_type),
+                "quantity": ln.quantity,
+                "list_price": ln.list_price,
+                "discount": ln.discount,
+                "net_price": ln.net_price,
+                "entitlement_id": ln.entitlement_id,
+                "errors": list(ln.validation_errors),
+                "ramps": [r.model_dump() for r in ln.ramps],
+            }
+            for ln in q.lines
+        ],
+    }
+
+
 def queue_item(state: RenewalState) -> dict[str, Any]:
     """Flatten a case into what the review screen needs."""
     docs = []
@@ -90,6 +132,9 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
         "checkpoints": [_checkpoint_dict(c) for c in state.open_checkpoints()],
         "doubtful_count": sum(len(d.doubtful_fields) for d in state.case.documents),
         "documents": docs,
+        "shadow_mode": state.shadow_mode,
+        "quote": quote_view(state),
+        "skyvine_request_text": state.skyvine_request_text,
     }
 
 
@@ -188,8 +233,67 @@ def _decide_entity(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]
     return out
 
 
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _decide_quote_review(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Approve the built quote for submission, or send it back for new pricing.
+
+    ``{"action": "approve", "approval_reason": str, "acknowledged_issues": bool}`` records the
+    (possibly edited) approval reason, remembers the Vector quote ID and moves the case to the
+    APPROVAL stage. Outside shadow mode the endpoint then submits the quote to Vector; the
+    ``will_submit`` flag in the returned decision tells it to.
+
+    ``{"action": "send_back", "note": str}`` discards the quote and the approved pricing, so the
+    case asks for new Skyvine-approved pricing on its next run.
+    """
+    action = decision.get("action")
+
+    if action == "approve":
+        quote = state.quote
+        if quote is None:
+            raise ValueError("This case has no quote to approve")
+        reason = _text(decision.get("approval_reason"))
+        if not reason:
+            raise ValueError("Enter the approval reason")
+        if "[MISSING]" in reason:
+            raise ValueError("Replace the [MISSING] placeholders in the approval reason first")
+        issues = cp.payload.get("issues") or []
+        if issues and decision.get("acknowledged_issues") is not True:
+            raise ValueError(f"Acknowledge the {len(issues)} validation issue(s) before approving")
+        if not state.shadow_mode and not quote.quote_id:
+            raise ValueError("The quote was not created in Vector (no quote ID), so it cannot be submitted")
+
+        will_submit = not state.shadow_mode
+        state.approval_reason_text = reason
+        if quote.quote_id:
+            state.case.quote_id = quote.quote_id
+        if will_submit:
+            state.case.status = CaseStatus.QUOTE_SUBMITTED
+        state.stage = RenewalStage.APPROVAL
+        return {
+            "action": "approve",
+            "approval_reason": reason,
+            "acknowledged_issues": bool(issues),
+            "will_submit": will_submit,
+            "submitted": False,
+        }
+
+    if action == "send_back":
+        note = _text(decision.get("note"))
+        if not note:
+            raise ValueError("Say what needs to change")
+        state.case.metadata.pop("approved_skus", None)
+        state.quote = None
+        return {"action": "send_back", "note": note}
+
+    raise ValueError("action must be 'approve' or 'send_back'")
+
+
 _DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
     CheckpointType.ENTITY_CHOICE: _decide_entity,
+    CheckpointType.QUOTE_REVIEW: _decide_quote_review,
 }
 
 
@@ -233,8 +337,13 @@ def apply_checkpoint_decision(
 def build_router(
     store: _Store,
     run_case: Callable[[str], Awaitable[None]] | None = None,
+    submit_quote: Callable[[str, str], Awaitable[Any]] | None = None,
 ) -> APIRouter:
-    """``run_case`` is called in the background after a decision so the case moves on."""
+    """``run_case`` is called in the background after a decision so the case moves on.
+
+    ``submit_quote(quote_id, approval_reason)`` submits an approved quote to Vector. It is only
+    called outside shadow mode, before anything is saved, so a failure leaves the case untouched.
+    """
     router = APIRouter()
 
     @router.get("/review", include_in_schema=False)
@@ -280,6 +389,24 @@ def build_router(
             raise HTTPException(status_code=409, detail=str(e)) from e
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
+
+        decision = cp.decision or {}
+        if decision.get("will_submit"):
+            if submit_quote is None:
+                raise HTTPException(status_code=503, detail="Submitting quotes to Vector is not configured")
+            try:
+                await submit_quote(state.case.quote_id or "", state.approval_reason_text or "")
+            except Exception as e:  # nothing has been saved yet, so the case is unchanged
+                logger.exception("Vector quote submission failed for case %s", case_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Could not submit the quote to Vector ({type(e).__name__}). Nothing was changed.",
+                ) from e
+            decision["submitted"] = True
+            state.add_audit(
+                "analyst", "quote_submitted", source_ref=state.case.quote_id, by=payload.analyst_email
+            )
+
         await store.save(state)
         if run_case:
             background_tasks.add_task(run_case, case_id)

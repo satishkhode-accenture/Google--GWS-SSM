@@ -17,7 +17,8 @@ a `payload` with the data a screen needs, and, once answered, the analyst's `dec
 |---|---|---|
 | `field_review` | A document has doubtful extracted fields (key = document) | Built: editable fields table |
 | `entity_choice` | The Entity Resolver can't pick one legal entity / contact | Built: candidate picker + manual entry |
-| `baseline_conflicts`, `pricing_confirm`, `skyvine_pricing`, `quote_review`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
+| `quote_review` | The quote has been built and validated | Built: quote, issues, editable approval reason, approve / send back |
+| `baseline_conflicts`, `pricing_confirm`, `skyvine_pricing`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
 
 Resolving a checkpoint records the decision, adds an audit entry, and **re-runs the case**, so the
 orchestrator picks up where it waited. Adding the same checkpoint again while one is open does
@@ -49,12 +50,29 @@ contact ID can't be picked. The choice is saved to `case.metadata["entity_resolu
 orchestrator uses to create the Vector opportunity and the quote builder reads later; the agent is
 not asked again.
 
+**Quote review** — the built quote (entity, term, billing, partner margin), every line with its
+list/discount/net price and yearly ramps (a missing entitlement is flagged), the validation issues
+with the next step the SOP prescribes for each (CPQ bug, fast-track exception + DSS chat, deal room
+note), and the drafted approval reason as editable text.
+
+- **Approve** needs a non-empty approval reason with no `[MISSING]` placeholders left, and, if there
+  are validation issues, an explicit acknowledgement. The case moves to the APPROVAL stage and the
+  Vector quote ID is recorded on the case.
+- Outside **shadow mode** approving also submits the quote to Vector (`POST /quotes/{id}/submit`)
+  with the approval reason. This happens *before* anything is saved: if Vector fails the API
+  returns 502, the case is unchanged and the analyst can retry. In shadow mode nothing is sent.
+- **Send back for new pricing** (note required) discards the quote and the approved pricing, so the
+  case asks for new Skyvine-approved pricing on its next run. A quote already created in Vector is
+  not deleted; it stays there as an orphan draft.
+- While a quote review is open, re-running the case does not rebuild the quote, so it won't
+  refill the Skyvine request or create a second quote in Vector.
+
 | Route | Purpose |
 |---|---|
 | `GET /review` | The screen ([`static/review.html`](src/gws_ssm/static/review.html), no build step, no external assets) |
 | `GET /review/queue` | Cases waiting on an analyst, oldest first, with their open checkpoints |
 | `POST /cases/{id}/documents/review` | Body: `doc_id`, `corrections` (`field → value`), `confirmed` (field list), `analyst_email` |
-| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. 404 unknown, 409 already resolved, 422 invalid |
+| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
 | `POST /cases/{id}/advance` | Unchanged: bulk-resolves **all** open checkpoints and re-runs (for Cloud Workflows / old clients) |
 
 Code: [`review.py`](src/gws_ssm/review.py). Notes:

@@ -90,6 +90,31 @@
   ul.tasks li:first-child { border-top: 0; padding-top: 0; }
   ul.tasks .actions { margin-top: 8px; }
 
+  .card h3 { font-size: 13px; margin: 16px 0 6px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .notice { padding: 8px 12px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-text); margin-bottom: 12px; }
+  .notice.live { background: var(--ok-bg); color: var(--ok-text); }
+  dl.summary { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 4px 16px; margin: 0 0 12px; }
+  dl.summary dt { color: var(--muted); }
+  dl.summary dd { margin: 0; word-break: break-word; }
+  .scroll-x { overflow-x: auto; }
+  table.qtable, table.ramp-table { width: 100%; border-collapse: collapse; }
+  table.qtable th, table.ramp-table th { text-align: left; font-size: 12px; color: var(--muted); padding: 4px 8px; font-weight: 600; }
+  table.qtable td, table.ramp-table td { padding: 6px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+  .qtable .r, .qtable th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.ramps td { border-top: 0; padding-top: 0; }
+  .ramp-table { margin: 6px 0 4px; }
+  .ramp-table td { padding: 3px 8px; }
+  .total { text-align: right; margin-top: 8px; }
+  .pill.bad { background: var(--err-bg); color: var(--err-text); }
+  ul.issues { margin: 0; padding-left: 0; list-style: none; }
+  ul.issues li { padding: 6px 0; border-top: 1px solid var(--line); }
+  ul.issues li:first-child { border-top: 0; }
+  label.ack { display: flex; gap: 8px; align-items: flex-start; margin-top: 10px; }
+  label.ack input { margin-top: 3px; }
+  .sendback[hidden], button[hidden] { display: none; }
+  .sendback { margin-top: 10px; }
+  @media (max-width: 800px) { dl.summary { grid-template-columns: max-content 1fr; } }
+
   .question { white-space: pre-wrap; margin-bottom: 6px; }
   .options { display: grid; gap: 8px; margin: 12px 0; }
   label.option {
@@ -327,8 +352,9 @@
         el("span", { text: `waiting ${ago(it.updated_at)}` }))));
 
     // One card per open checkpoint. Types with a dedicated screen get it; the rest are plain tasks.
-    const tasks = it.checkpoints.filter((c) => c.type !== "entity_choice");
+    const tasks = it.checkpoints.filter((c) => c.type !== "entity_choice" && !(c.type === "quote_review" && it.quote));
     for (const cp of it.checkpoints.filter((c) => c.type === "entity_choice")) host.append(renderEntityChoice(it, cp));
+    for (const cp of it.checkpoints.filter((c) => c.type === "quote_review" && it.quote)) host.append(renderQuoteReview(it, cp));
     if (tasks.length) {
       host.append(el("div", { class: "card" }, el("h2", { text: "Pending tasks" }),
         el("ul", { class: "tasks" }, tasks.map((cp) => renderTask(it, cp)))));
@@ -432,6 +458,113 @@
     });
     card.append(el("div", { class: "actions" }, btn,
       el("span", { class: "hint", text: "The case resumes automatically and creates the Vector opportunity with this entity." })), msg);
+    return card;
+  }
+
+  // ---- quote review ----
+  const ROUTES = {
+    cpq_bug: "File a CPQ System Issue bug",
+    fast_track_exception: "Fast-track exception request + DSS chat",
+    deal_room: "Add a deal room note",
+  };
+  const num = (n, d = 2) => (n === null || n === undefined || n === "" || isNaN(Number(n)))
+    ? "—" : Number(n).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+
+  function kv(label, value) {
+    return [el("dt", { text: label }), el("dd", { text: value === null || value === undefined || value === "" ? "—" : String(value) })];
+  }
+
+  function renderQuoteReview(it, cp) {
+    const q = it.quote, p = cp.payload || {};
+    const issues = Array.isArray(p.issues) ? p.issues : [];
+    const card = el("div", { class: "card" }, el("h2", { text: "Review the quote" }));
+
+    card.append(it.shadow_mode
+      ? el("div", { class: "notice", text: "Shadow mode: approving records your decision but does not submit anything to Vector." })
+      : el("div", { class: "notice live", text: q.quote_id
+          ? `Approving submits quote ${q.quote_id} to Vector for approval.`
+          : "This quote has no Vector quote ID, so it cannot be submitted." }));
+
+    card.append(el("dl", { class: "summary" }, [
+      kv("Domain", q.domain), kv("Operation", q.operation_type),
+      kv("Channel", q.channel), kv("Term", `${q.term_months} months${q.start_date ? " (" + q.start_date + " → " + (q.end_date || "?") + ")" : ""}`),
+      kv("Billing", q.billing_frequency), kv("Partner margin", q.partner_margin != null ? q.partner_margin + "%" : null),
+      kv("Legal entity", [q.legal_entity_name, q.legal_entity_id && `(${q.legal_entity_id})`].filter(Boolean).join(" ")),
+      kv("Billing account", q.billing_account_id), kv("Contact", q.contact_id), kv("Vector quote", q.quote_id),
+    ].flat()));
+
+    // Lines, each with its yearly ramps underneath.
+    const tbody = el("tbody");
+    for (const ln of q.lines) {
+      tbody.append(el("tr", {},
+        el("td", {}, el("div", { text: ln.sku_name || ln.sku_id }), el("div", { class: "mono hint", text: ln.sku_id })),
+        el("td", { class: "r", text: num(ln.quantity, 0) }), el("td", { class: "r", text: num(ln.list_price) }),
+        el("td", { class: "r", text: num(ln.discount, 1) + "%" }), el("td", { class: "r", text: num(ln.net_price) }),
+        el("td", {}, ln.entitlement_id ? el("span", { class: "mono", text: ln.entitlement_id }) : el("span", { class: "pill bad", text: "missing" }))));
+      if (ln.ramps.length) {
+        tbody.append(el("tr", { class: "ramps" }, el("td", { colspan: "6" },
+          el("details", {}, el("summary", { text: `${ln.ramps.length} yearly ramp${ln.ramps.length === 1 ? "" : "s"}` }),
+            el("table", { class: "ramp-table" },
+              el("thead", {}, el("tr", {}, ["Year", "Qty", "Discount", "Net price", "Total"].map((h) => el("th", { text: h })))),
+              el("tbody", {}, ln.ramps.map((r) => el("tr", {},
+                el("td", { text: r.year }), el("td", { text: num(r.quantity, 0) }), el("td", { text: num(r.discount, 1) + "%" }),
+                el("td", { text: num(r.net_price) }), el("td", { text: num(r.total_value) })))))))));
+      }
+      for (const err of ln.errors) tbody.append(el("tr", {}, el("td", { colspan: "6", class: "hint err", text: `${ln.sku_id}: ${err}` })));
+    }
+    card.append(el("div", { class: "scroll-x" }, el("table", { class: "qtable" },
+      el("thead", {}, el("tr", {}, ["SKU", "Qty", "List", "Discount", "Net", "Entitlement"].map((h, i) => el("th", { class: i && i < 5 ? "r" : "", text: h })))),
+      tbody)));
+    card.append(el("div", { class: "total" }, `First-year total: `, el("strong", { text: num(q.total_value) })));
+
+    // Validation issues, with the route the SOP says each one takes.
+    if (issues.length) {
+      card.append(el("h3", { text: `Validation issues (${issues.length})` }));
+      card.append(el("ul", { class: "issues" }, issues.map((i) =>
+        el("li", {}, el("span", { class: "pill bad", text: i.code }), " ", i.message,
+          i.route ? el("div", { class: "hint", text: "Next step: " + (ROUTES[i.route] || i.route) }) : null))));
+      if (p.explanation) card.append(el("details", {}, el("summary", { text: "Explanation for the ticket" }),
+        el("div", { class: "question", text: p.explanation })));
+    }
+
+    // Approval reason (drafted by the agent; editable) and the decision.
+    card.append(el("h3", { text: "Approval reason" }));
+    const reason = el("textarea", { "aria-label": "Approval reason", rows: "7" });
+    reason.value = p.approval_reason || "";
+    const warn = el("div", { class: "hint err", role: "alert" });
+    const syncWarn = () => { warn.textContent = reason.value.includes("[MISSING]") ? "Replace the [MISSING] placeholders before approving." : ""; };
+    reason.addEventListener("input", syncWarn); syncWarn();
+    card.append(reason, warn);
+
+    let ack = null;
+    if (issues.length) {
+      ack = el("input", { type: "checkbox" });
+      card.append(el("label", { class: "ack" }, ack, ` I've reviewed the ${issues.length} validation issue${issues.length === 1 ? "" : "s"} and will follow the next steps above.`));
+    }
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    reason.addEventListener("input", () => { msg.textContent = ""; });   // don't leave a stale error after the fix
+    const approveBtn = el("button", { class: "primary", type: "button", text: it.shadow_mode ? "Approve (shadow)" : "Approve & submit to Vector" });
+    approveBtn.addEventListener("click", () => {
+      msg.textContent = "";
+      if (!reason.value.trim()) { msg.textContent = "Enter the approval reason."; return; }
+      if (reason.value.includes("[MISSING]")) { msg.textContent = "Replace the [MISSING] placeholders first."; return; }
+      if (ack && !ack.checked) { msg.textContent = "Tick the box to confirm you've reviewed the validation issues."; return; }
+      if (!it.shadow_mode && !confirm(`Submit quote ${q.quote_id} for ${it.customer_name || it.case_id} to Vector?`)) return;
+      resolveCheckpoint(it, cp, { action: "approve", approval_reason: reason.value.trim(), acknowledged_issues: !!(ack && ack.checked) }, approveBtn);
+    });
+
+    const note = el("textarea", { "aria-label": "What needs to change", rows: "3", placeholder: "What needs to change? (e.g. wrong discount for year 2)" });
+    const noteBox = el("div", { class: "sendback", hidden: true }, note);
+    const sendBtn = el("button", { type: "button", text: "Send back for new pricing" });
+    const confirmSend = el("button", { type: "button", hidden: true, text: "Confirm send back" });
+    sendBtn.addEventListener("click", () => { noteBox.hidden = false; confirmSend.hidden = false; sendBtn.hidden = true; note.focus(); });
+    confirmSend.addEventListener("click", () => {
+      msg.textContent = "";
+      if (!note.value.trim()) { msg.textContent = "Say what needs to change."; return; }
+      resolveCheckpoint(it, cp, { action: "send_back", note: note.value.trim() }, confirmSend);
+    });
+    card.append(el("div", { class: "actions" }, approveBtn, sendBtn, confirmSend), noteBox, msg);
     return card;
   }
 

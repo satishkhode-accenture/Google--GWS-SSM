@@ -138,7 +138,7 @@ def test_resolving_twice_or_unknown_checkpoint_fails():
 
 def test_generic_checkpoint_is_just_acknowledged():
     s = make_state()
-    cp = s.add_checkpoint(CheckpointType.QUOTE_REVIEW, "Review quote")
+    cp = s.add_checkpoint(CheckpointType.BASELINE_CONFLICTS, "Confirm baseline conflicts")
     apply_checkpoint_decision(s, cp.id, {"note": "looks fine"}, "a@x.com")
     assert cp.decision == {"note": "looks fine"} and not cp.is_open
     assert "entity_resolution" not in s.case.metadata
