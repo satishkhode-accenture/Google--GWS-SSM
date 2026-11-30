@@ -1,0 +1,47 @@
+# Cloud Workflows definition for the GWS SSM renewal pipeline.
+# Called when a case advances through stages that need orchestration.
+# The workflow polls Firestore stage and calls the Cloud Run service.
+
+main:
+  params: [args]
+  steps:
+    - init:
+        assign:
+          - case_id: ${args.case_id}
+          - service_url: ${sys.get_env("CLOUD_RUN_SERVICE_URL")}
+          - max_wait_minutes: 10
+
+    - run_orchestrator:
+        call: http.post
+        args:
+          url: ${service_url + "/cases/" + case_id + "/run"}
+          auth:
+            type: OIDC
+        result: run_response
+
+    - check_stage:
+        call: http.get
+        args:
+          url: ${service_url + "/cases/" + case_id}
+          auth:
+            type: OIDC
+        result: state_response
+
+    - evaluate:
+        switch:
+          - condition: ${state_response.body.stage == "done"}
+            next: done
+          - condition: ${state_response.body.stage == "error"}
+            next: failed
+          - condition: ${len(state_response.body.analyst_pending_items) > 0}
+            next: waiting_for_analyst
+        next: done
+
+    - waiting_for_analyst:
+        return: ${"Waiting for analyst: " + case_id}
+
+    - done:
+        return: ${"Completed: " + case_id}
+
+    - failed:
+        raise: ${"Case " + case_id + " entered error state"}

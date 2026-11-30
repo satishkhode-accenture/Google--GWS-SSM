@@ -1,0 +1,158 @@
+"""FastAPI application for Cloud Run.
+
+Endpoints:
+  POST /cases/scan          — trigger Opportunity Scanner (called by Cloud Scheduler)
+  POST /cases/{id}/run      — advance a case one stage (called by Workflows or events)
+  POST /cases/{id}/advance  — analyst confirms a human checkpoint and re-runs
+  POST /cases/{id}/document — ingest a document from the intake form
+  GET  /cases/{id}          — read state (for the analyst cockpit)
+  GET  /health              — liveness probe
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from typing import Any
+
+import uvicorn
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from pydantic import BaseModel
+
+from gws_ssm.config import get_settings
+from gws_ssm.infra.firestore import StateStore
+from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
+from gws_ssm.services.opportunity_scanner import OpportunityScanner
+
+logging.basicConfig(level=get_settings().log_level)
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):  # type: ignore[type-arg]
+    logger.info("GWS SSM Agentic service starting (shadow_mode=%s)", get_settings().shadow_mode)
+    yield
+    logger.info("GWS SSM Agentic service shutting down")
+
+
+app = FastAPI(
+    title="GWS SSM Renewals Agentic Service",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+_scanner = OpportunityScanner()
+_orchestrator = RenewalOrchestrator()
+_store = StateStore()
+
+
+# ── Health ────────────────────────────────────────────────────────────────────
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+# ── Scanner (Cloud Scheduler trigger) ─────────────────────────────────────────
+
+@app.post("/cases/scan")
+async def scan_cases(background_tasks: BackgroundTasks) -> dict[str, Any]:
+    """Find new renewal cases and open them in Firestore."""
+    new_ids = await _scanner.scan()
+    for case_id in new_ids:
+        background_tasks.add_task(_orchestrator.run, case_id)
+    return {"new_cases": len(new_ids), "case_ids": new_ids}
+
+
+# ── Case lifecycle ────────────────────────────────────────────────────────────
+
+@app.post("/cases/{case_id}/run")
+async def run_case(case_id: str, background_tasks: BackgroundTasks) -> dict[str, str]:
+    """Advance the case one stage (called by Cloud Workflows or event triggers)."""
+    state = await _store.load(case_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+    background_tasks.add_task(_orchestrator.run, case_id)
+    return {"status": "queued", "case_id": case_id, "stage": state.stage}
+
+
+class AdvancePayload(BaseModel):
+    resolution: dict[str, Any] = {}
+    analyst_email: str = ""
+
+
+@app.post("/cases/{case_id}/advance")
+async def advance_case(
+    case_id: str,
+    payload: AdvancePayload,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    """Analyst resolves a human checkpoint; orchestrator continues."""
+    state = await _store.load(case_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+
+    state.analyst_pending_items.clear()
+    if payload.resolution:
+        state.case.metadata.update(payload.resolution)
+    state.add_audit("analyst", "checkpoint_resolved", details={"by": payload.analyst_email})
+    await _store.save(state)
+    background_tasks.add_task(_orchestrator.run, case_id)
+    return {"status": "advancing", "case_id": case_id, "stage": state.stage}
+
+
+class DocumentPayload(BaseModel):
+    filename: str
+    mime_type: str
+    content_base64: str  # base64-encoded file bytes
+
+
+@app.post("/cases/{case_id}/document")
+async def ingest_document(case_id: str, payload: DocumentPayload) -> dict[str, Any]:
+    """Ingest a document and run the Document Intake Agent."""
+    import base64
+
+    state = await _store.load(case_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+
+    from gws_ssm.agents.document_intake import DocumentIntakeAgent
+    from gws_ssm.connectors.vector import VectorConnector
+
+    intake = DocumentIntakeAgent()
+    vector = VectorConnector()
+    raw_case = await vector.get_case(case_id)
+
+    file_bytes = base64.b64decode(payload.content_base64)
+    doc = await intake.process(
+        case_id=case_id,
+        file_bytes=file_bytes,
+        mime_type=payload.mime_type,
+        filename=payload.filename,
+        vector_case=raw_case,
+    )
+    state.case.documents.append(doc)
+    if doc.doubtful_fields:
+        state.analyst_pending_items.append(
+            f"Review {len(doc.doubtful_fields)} doubtful field(s) in {payload.filename}"
+        )
+    await _store.save(state)
+    return {
+        "doc_type": doc.doc_type,
+        "doubtful_fields": doc.doubtful_fields,
+        "extracted_fields": doc.extracted_fields,
+    }
+
+
+# ── State read (analyst cockpit) ──────────────────────────────────────────────
+
+@app.get("/cases/{case_id}")
+async def get_case(case_id: str) -> dict[str, Any]:
+    state = await _store.load(case_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+    return state.model_dump(mode="json")
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host="0.0.0.0", port=8080, reload=False)
