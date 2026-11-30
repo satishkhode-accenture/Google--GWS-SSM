@@ -61,6 +61,18 @@ class PriorContractData(BaseModel):
     source_conflicts: list[str] = Field(default_factory=list)
     sources: list[str] = Field(default_factory=list)
 
+    @property
+    def term_months(self) -> int:
+        """Contract term in months, at least 12 (the rule the quote builder and Skyvine filler use)."""
+        if self.contract_start and self.contract_end:
+            months = (
+                (self.contract_end.year - self.contract_start.year) * 12
+                + self.contract_end.month
+                - self.contract_start.month
+            )
+            return max(months, 12)
+        return 12
+
 
 class RenewalCase(BaseModel):
     case_id: str

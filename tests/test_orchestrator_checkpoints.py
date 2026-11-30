@@ -303,3 +303,46 @@ async def test_sent_back_quote_is_rebuilt_only_after_new_pricing(orch):
     await o._stage_quote(s)
     assert o._quote_builder.build.calls == 2
     assert s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+
+
+async def test_analysts_skyvine_pricing_reaches_the_quote_builder_and_filler(orch):
+    from gws_ssm.models.quote import RenewalQuote
+    from gws_ssm.review import apply_checkpoint_decision
+
+    seen: dict[str, dict] = {}
+
+    async def fill(**kw):
+        seen["fill"] = kw
+        return {"text": "t"}
+
+    async def build(**kw):
+        seen["build"] = kw
+        return RenewalQuote(opportunity_id="OPP-1", domain="acme.com")
+
+    async def validate(**kw):
+        return SimpleNamespace(passed=True, issues=[], explanations={})
+
+    o, s = orch(), state_at(RenewalStage.QUOTE)
+    o._skyvine_filler = SimpleNamespace(fill=fill)
+    o._quote_builder = SimpleNamespace(build=build)
+    o._quote_validator = SimpleNamespace(validate=validate)
+    o._approval_drafter = SimpleNamespace(draft_approval_reason=Counter("Reason."))
+
+    await o._stage_quote(s)  # no pricing yet
+    (cp,) = s.open_checkpoints(CheckpointType.SKYVINE_PRICING)
+    assert "build" not in seen
+
+    apply_checkpoint_decision(
+        s, cp.id,
+        {"skus": [{"sku_id": "GWS-BS", "sku_name": "Business Standard", "quantity": 500,
+                   "list_price": 14.4, "discount": 20}]},
+        "a@x.com",
+    )
+    await o._stage_quote(s)
+
+    expected = [{"sku_id": "GWS-BS", "sku_name": "Business Standard", "quantity": 500,
+                 "list_price": 14.4, "discount": 20.0}]
+    assert seen["build"]["approved_skus"] == expected
+    assert seen["fill"]["approved_skus"] == expected
+    assert seen["fill"]["list_prices"] == {"GWS-BS": 14.4}
+    assert s.open_checkpoints(CheckpointType.QUOTE_REVIEW)

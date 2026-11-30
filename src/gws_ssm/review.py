@@ -13,6 +13,7 @@ one records the decision, then re-runs the orchestrator so the case moves on.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -103,6 +104,81 @@ def quote_view(state: RenewalState) -> dict[str, Any] | None:
     }
 
 
+def _pos_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float) and value.is_integer() and value > 0:
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit() and int(value) > 0:
+        return int(value)
+    return None
+
+
+def pricing_context(state: RenewalState) -> dict[str, Any]:
+    """What the analyst needs to enter Skyvine-approved pricing, with suggested starting rows.
+
+    Suggestions come from, in order: the previous pricing entered for this case (e.g. after a quote
+    was sent back), then the SKUs the intake agent read from the customer's documents. The prior
+    contract's per-SKU discounts are offered as a starting discount. Nothing here is authoritative;
+    the analyst confirms every number.
+    """
+    baseline = state.prior_contract
+    term = baseline.term_months if baseline else 12
+    baseline_discounts = dict(baseline.discounts) if baseline else {}
+
+    rows: dict[str, dict[str, Any]] = {}
+
+    def add_row(sku_id: Any, name: Any, qty: Any, source: str, **extra: Any) -> None:
+        if not isinstance(sku_id, str) or not sku_id.strip() or sku_id in rows:
+            return
+        # Stored year discounts are [{"discount": x}, ...] (the quote builder's shape); the screen wants numbers.
+        yearly = [y.get("discount") if isinstance(y, dict) else y for y in extra.get("year_discounts") or []]
+        rows[sku_id] = {
+            "sku_id": sku_id.strip(),
+            "sku_name": name if isinstance(name, str) else "",
+            "quantity": _pos_int(qty),
+            "list_price": extra.get("list_price"),
+            "discount": extra.get("discount", baseline_discounts.get(sku_id)),
+            "year_discounts": yearly,
+            "source": source,
+        }
+
+    previous = next(
+        (c for c in reversed(state.checkpoints)
+         if c.type == CheckpointType.SKYVINE_PRICING and c.decision and c.decision.get("skus")),
+        None,
+    )
+    if previous:
+        for s in previous.decision["skus"]:
+            add_row(s.get("sku_id"), s.get("sku_name"), s.get("quantity"), "previous entry",
+                    list_price=s.get("list_price"), discount=s.get("discount"),
+                    year_discounts=s.get("year_discounts"))
+
+    for d in state.case.documents:
+        skus = d.extracted_fields.get("skus")
+        for s in skus if isinstance(skus, list) else []:
+            if isinstance(s, dict):
+                add_row(s.get("sku_id"), s.get("sku_name"), s.get("quantity"), f"document {d.doc_id}")
+
+    sent_back = next(
+        (c.decision["note"] for c in reversed(state.checkpoints)
+         if c.type == CheckpointType.QUOTE_REVIEW and c.decision and c.decision.get("action") == "send_back"),
+        None,
+    )
+    return {
+        "term_months": term,
+        "years": max(term // 12, 1),
+        "channel": str(state.case.channel),
+        "partner_margin": baseline.partner_margin if baseline else None,
+        "current_contract_id": baseline.subscription_id if baseline else None,
+        "baseline_discounts": baseline_discounts,
+        "suggested": list(rows.values()),
+        "sent_back_note": sent_back,
+    }
+
+
 def queue_item(state: RenewalState) -> dict[str, Any]:
     """Flatten a case into what the review screen needs."""
     docs = []
@@ -135,6 +211,7 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
         "shadow_mode": state.shadow_mode,
         "quote": quote_view(state),
         "skyvine_request_text": state.skyvine_request_text,
+        "pricing": pricing_context(state) if state.open_checkpoints(CheckpointType.SKYVINE_PRICING) else None,
     }
 
 
@@ -291,9 +368,82 @@ def _decide_quote_review(state: RenewalState, cp: Checkpoint, decision: dict[str
     raise ValueError("action must be 'approve' or 'send_back'")
 
 
+def _number(value: Any, label: str, field: str, lo: float, hi: float | None = None, *, strict_lo: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{label}: {field} must be a number")
+    if value < lo or (strict_lo and value == lo) or (hi is not None and value > hi):
+        bound = f"greater than {lo:g}" if strict_lo else f"at least {lo:g}"
+        raise ValueError(f"{label}: {field} must be {bound}" + (f" and at most {hi:g}" if hi is not None else ""))
+    return float(value)
+
+
+def _decide_skyvine_pricing(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Store the Skyvine-approved SKU pricing where the quote stage reads it.
+
+    ``{"skus": [{"sku_id", "sku_name"?, "quantity", "list_price", "discount" | "year_discounts"}], "approval_ref"?}``
+
+    ``list_price`` is per seat per month (the quote builder multiplies by quantity and 12). For a
+    multi-year term there must be one discount per contract year, because the quote validator
+    expects one ramp per year; the first year's discount is also stored as the line discount.
+    """
+    rows = decision.get("skus")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Add at least one SKU")
+    years = max((state.prior_contract.term_months if state.prior_contract else 12) // 12, 1)
+
+    approved: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, r in enumerate(rows, 1):
+        if not isinstance(r, dict):
+            raise ValueError(f"Row {i}: invalid entry")
+        sku_id = _text(r.get("sku_id"))
+        if not sku_id:
+            raise ValueError(f"Row {i}: SKU ID is required")
+        if sku_id in seen:
+            raise ValueError(f"{sku_id}: listed more than once")
+        seen.add(sku_id)
+
+        qty = r.get("quantity")
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or not float(qty).is_integer() or qty < 1:
+            raise ValueError(f"{sku_id}: quantity must be a whole number of at least 1")
+        list_price = _number(r.get("list_price"), sku_id, "list price", 0, strict_lo=True)
+
+        yearly = r.get("year_discounts")
+        if isinstance(yearly, list) and yearly:
+            if len(yearly) != years:
+                raise ValueError(f"{sku_id}: enter {years} yearly discount(s) to match the {years * 12}-month term")
+            discounts = [_number(y.get("discount") if isinstance(y, dict) else y, sku_id, "discount", 0, 100) for y in yearly]
+        elif years > 1:
+            raise ValueError(f"{sku_id}: enter {years} yearly discounts to match the {years * 12}-month term")
+        else:
+            discounts = [_number(r.get("discount"), sku_id, "discount", 0, 100)]
+
+        line: dict[str, Any] = {
+            "sku_id": sku_id,
+            "sku_name": _text(r.get("sku_name")) or sku_id,
+            "quantity": int(qty),
+            "list_price": list_price,
+            "discount": discounts[0],
+        }
+        if years > 1 or isinstance(yearly, list) and yearly:
+            line["year_discounts"] = [{"discount": d} for d in discounts]  # the quote builder's shape
+        approved.append(line)
+
+    ref = _text(decision.get("approval_ref"))
+    if len(ref) > 200:
+        raise ValueError("Approval reference is too long (200 characters at most)")
+
+    state.case.metadata["approved_skus"] = approved
+    state.case.metadata["list_prices"] = {s["sku_id"]: s["list_price"] for s in approved}
+    if ref:
+        state.case.metadata["skyvine_approval_ref"] = ref
+    return {"skus": approved, "approval_ref": ref}
+
+
 _DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
     CheckpointType.ENTITY_CHOICE: _decide_entity,
     CheckpointType.QUOTE_REVIEW: _decide_quote_review,
+    CheckpointType.SKYVINE_PRICING: _decide_skyvine_pricing,
 }
 
 

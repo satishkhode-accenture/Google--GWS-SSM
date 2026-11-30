@@ -18,7 +18,8 @@ a `payload` with the data a screen needs, and, once answered, the analyst's `dec
 | `field_review` | A document has doubtful extracted fields (key = document) | Built: editable fields table |
 | `entity_choice` | The Entity Resolver can't pick one legal entity / contact | Built: candidate picker + manual entry |
 | `quote_review` | The quote has been built and validated | Built: quote, issues, editable approval reason, approve / send back |
-| `baseline_conflicts`, `pricing_confirm`, `skyvine_pricing`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
+| `skyvine_pricing` | The quote stage has no approved SKU pricing yet (also after a quote is sent back) | Built: pricing table with suggestions |
+| `baseline_conflicts`, `pricing_confirm`, `agreement_review`, `close_out`, `task` | Respective orchestrator stages | Shown as a task with its details and a "Mark done" button; dedicated screens still to build |
 
 Resolving a checkpoint records the decision, adds an audit entry, and **re-runs the case**, so the
 orchestrator picks up where it waited. Adding the same checkpoint again while one is open does
@@ -50,6 +51,21 @@ contact ID can't be picked. The choice is saved to `case.metadata["entity_resolu
 orchestrator uses to create the Vector opportunity and the quote builder reads later; the agent is
 not asked again.
 
+**Skyvine pricing** — a table of the approved SKUs: ID, name, quantity, list price (per seat per
+month) and discount, with live net price and first-year value per row. For a multi-year term there
+is one discount input per contract year, because the quote validator requires one ramp per year.
+Starting rows come from the previous entry for the case (e.g. after a quote was sent back, with the
+reviewer's note shown), then from the SKUs the intake agent read from documents, with the prior
+contract's discount as a first guess; every number must be confirmed. Discounts over 80% show a
+warning. An optional Skyvine approval reference is stored in `case.metadata["skyvine_approval_ref"]`.
+
+Saving writes `case.metadata["approved_skus"]` (with `year_discounts` as `[{"discount": x}, ...]`
+for multi-year terms, the first year's discount also stored as the line discount) and
+`case.metadata["list_prices"]` (SKU → list price), which are what the quote builder, validator and
+Skyvine filler read, then re-runs the case so the quote is built. Validation is enforced on the
+server (whole numbers for quantity, list price above 0, discounts 0–100, no duplicate SKUs, the
+right number of yearly discounts) and rejects the whole submission if any row is bad.
+
 **Quote review** — the built quote (entity, term, billing, partner margin), every line with its
 list/discount/net price and yearly ramps (a missing entitlement is flagged), the validation issues
 with the next step the SOP prescribes for each (CPQ bug, fast-track exception + DSS chat, deal room
@@ -72,7 +88,7 @@ note), and the drafted approval reason as editable text.
 | `GET /review` | The screen ([`static/review.html`](src/gws_ssm/static/review.html), no build step, no external assets) |
 | `GET /review/queue` | Cases waiting on an analyst, oldest first, with their open checkpoints |
 | `POST /cases/{id}/documents/review` | Body: `doc_id`, `corrections` (`field → value`), `confirmed` (field list), `analyst_email` |
-| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
+| `POST /cases/{id}/checkpoints/{checkpoint_id}/resolve` | Body: `decision`, `analyst_email`. Entity choice: `{"candidate_index": n}` or `{"manual": {...}}`. Skyvine pricing: `{"skus": [{"sku_id", "sku_name", "quantity", "list_price", "discount" or "year_discounts"}], "approval_ref"}`. Quote review: `{"action": "approve", "approval_reason": "...", "acknowledged_issues": true}` or `{"action": "send_back", "note": "..."}`. 404 unknown, 409 already resolved, 422 invalid, 502 Vector submission failed |
 | `POST /cases/{id}/advance` | Unchanged: bulk-resolves **all** open checkpoints and re-runs (for Cloud Workflows / old clients) |
 
 Code: [`review.py`](src/gws_ssm/review.py). Notes:
@@ -82,8 +98,6 @@ Code: [`review.py`](src/gws_ssm/review.py). Notes:
 - Extracted and agent-generated text is untrusted; the page renders it only as text.
 - Saving loads and rewrites the whole case document, as `advance` does, so a save that overlaps
   an orchestrator run on the same case can overwrite the other's changes.
-- Resolving `skyvine_pricing` with "Mark done" does not supply the approved SKUs the quote stage
-  needs, so the checkpoint reappears on the next run until that screen exists.
 - The queue endpoint reads all non-terminal cases and filters in memory; fine for hundreds of
   cases, revisit if volume grows.
 

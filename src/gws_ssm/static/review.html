@@ -115,6 +115,15 @@
   .sendback { margin-top: 10px; }
   @media (max-width: 800px) { dl.summary { grid-template-columns: max-content 1fr; } }
 
+  table.pricing { width: 100%; border-collapse: collapse; min-width: 720px; }
+  table.pricing th { text-align: left; font-size: 12px; color: var(--muted); padding: 4px 6px; font-weight: 600; }
+  table.pricing td { padding: 6px; border-top: 1px solid var(--line); vertical-align: top; }
+  table.pricing td.r { text-align: right; font-variant-numeric: tabular-nums; padding-top: 12px; white-space: nowrap; }
+  table.pricing input { min-width: 56px; }
+  table.pricing td:nth-child(2) input { min-width: 150px; }
+  .yd { display: flex; gap: 6px; }
+  input.invalid { border-color: var(--err-text); }
+
   .question { white-space: pre-wrap; margin-bottom: 6px; }
   .options { display: grid; gap: 8px; margin: 12px 0; }
   label.option {
@@ -352,7 +361,11 @@
         el("span", { text: `waiting ${ago(it.updated_at)}` }))));
 
     // One card per open checkpoint. Types with a dedicated screen get it; the rest are plain tasks.
-    const tasks = it.checkpoints.filter((c) => c.type !== "entity_choice" && !(c.type === "quote_review" && it.quote));
+    const hasOwnCard = (c) => c.type === "entity_choice"
+      || (c.type === "quote_review" && it.quote)
+      || (c.type === "skyvine_pricing" && it.pricing);
+    const tasks = it.checkpoints.filter((c) => !hasOwnCard(c));
+    for (const cp of it.checkpoints.filter((c) => c.type === "skyvine_pricing" && it.pricing)) host.append(renderSkyvinePricing(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "entity_choice")) host.append(renderEntityChoice(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "quote_review" && it.quote)) host.append(renderQuoteReview(it, cp));
     if (tasks.length) {
@@ -459,6 +472,139 @@
     card.append(el("div", { class: "actions" }, btn,
       el("span", { class: "hint", text: "The case resumes automatically and creates the Vector opportunity with this entity." })), msg);
     return card;
+  }
+
+  // ---- Skyvine pricing ----
+  const toNum = (text) => (String(text).trim() === "" ? NaN : Number(text));
+
+  function renderSkyvinePricing(it, cp) {
+    const ctx = it.pricing;
+    const years = ctx.years;
+    const card = el("div", { class: "card" }, el("h2", { text: "Enter the Skyvine-approved pricing" }));
+    if (ctx.sent_back_note) {
+      card.append(el("div", { class: "notice", text: "Sent back from quote review: " + ctx.sent_back_note }));
+    }
+    const facts = [
+      kv("Term", `${ctx.term_months} months (${years} contract year${years === 1 ? "" : "s"})`),
+      kv("Channel", ctx.channel),
+      kv("Partner margin", ctx.partner_margin != null ? ctx.partner_margin + "%" : null),
+      kv("Current contract", ctx.current_contract_id),
+    ];
+    card.append(el("dl", { class: "summary" }, facts.flat()));
+    card.append(el("div", { class: "hint", text: "Prices are per seat per month. Net = list price × (1 − discount). "
+      + (years > 1 ? `Enter one discount for each of the ${years} contract years.` : "") }));
+
+    const tbody = el("tbody");
+    const rows = [];
+    const totalEl = el("strong", { text: "—" });
+
+    function recalc() {
+      let total = 0;
+      for (const r of rows) {
+        const list = toNum(r.list.value), qty = toNum(r.qty.value), d1 = toNum(r.disc[0].value);
+        const net = list * (1 - d1 / 100);
+        const ok = isFinite(net) && isFinite(qty);
+        r.net.textContent = isFinite(net) ? num(net, 4) : "—";
+        r.value.textContent = ok ? num(net * qty * 12) : "—";
+        if (ok) total += net * qty * 12;
+        const high = r.disc.some((i) => toNum(i.value) > 80);
+        r.warn.textContent = high ? "Unusually high discount (over 80%)" : "";
+      }
+      totalEl.textContent = rows.length ? num(total) : "—";
+    }
+
+    function field(value, label, cls) {
+      const input = el("input", { type: "text", inputmode: "decimal", autocomplete: "off", "aria-label": label, class: cls || "" });
+      input.value = value === null || value === undefined ? "" : String(value);
+      input.addEventListener("input", () => { input.classList.remove("invalid"); recalc(); });
+      return input;
+    }
+
+    function addRow(s) {
+      s = s || {};
+      const r = {
+        id: field(s.sku_id, "SKU ID"), name: field(s.sku_name, "SKU name"),
+        qty: field(s.quantity, "Quantity"), list: field(s.list_price, "List price"),
+        disc: [], net: el("span"), value: el("span"), warn: el("div", { class: "hint err" }),
+      };
+      const given = Array.isArray(s.year_discounts) && s.year_discounts.length ? s.year_discounts : [s.discount];
+      for (let y = 0; y < years; y++) {
+        r.disc.push(field(given[y], years > 1 ? `Discount % year ${y + 1}` : "Discount %"));
+      }
+      const remove = el("button", { type: "button", "aria-label": "Remove SKU", text: "✕" });
+      const cells = [
+        el("td", {}, r.id, s.source ? el("div", { class: "hint", text: "from " + s.source }) : null),
+        el("td", {}, r.name), el("td", {}, r.qty), el("td", {}, r.list),
+        el("td", {}, el("div", { class: "yd" }, r.disc), r.warn),
+        el("td", { class: "r" }, r.net), el("td", { class: "r" }, r.value), el("td", {}, remove),
+      ];
+      r.tr = el("tr", {}, cells);
+      remove.addEventListener("click", () => {
+        rows.splice(rows.indexOf(r), 1);
+        r.tr.remove();
+        recalc();
+      });
+      rows.push(r);
+      tbody.append(r.tr);
+      recalc();
+    }
+
+    const heads = ["SKU ID", "Name", "Qty", "List price", years > 1 ? "Discount % per year" : "Discount %", "Net (yr 1)", "Yr-1 value", ""];
+    const thead = el("thead", {}, el("tr", {}, heads.map((h) => el("th", { text: h }))));
+    card.append(el("div", { class: "scroll-x" }, el("table", { class: "pricing" }, thead, tbody)));
+
+    for (const s of ctx.suggested) addRow(s);
+    if (!ctx.suggested.length) addRow();
+
+    const addBtn = el("button", { type: "button", text: "+ Add SKU" });
+    addBtn.addEventListener("click", () => addRow());
+    card.append(el("div", { class: "actions" }, addBtn,
+      el("span", { class: "total" }, "First-year total: ", totalEl)));
+
+    if (ctx.suggested.length) {
+      card.append(el("div", { class: "hint", text: "SKUs and quantities are suggestions from the customer's documents; "
+        + "discounts are the prior contract's. Check every number against the Skyvine approval." }));
+    }
+
+    const ref = el("input", { type: "text", "aria-label": "Skyvine approval reference", placeholder: "Skyvine request / approval ID (optional)", autocomplete: "off" });
+    card.append(el("h3", { text: "Skyvine reference" }), ref);
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const save = el("button", { class: "primary", type: "button", text: "Save approved pricing" });
+    save.addEventListener("click", () => {
+      const result = collectPricing(rows, years);
+      msg.textContent = result.errors.length ? result.errors.slice(0, 4).join(" · ") : "";
+      if (result.errors.length) return;
+      resolveCheckpoint(it, cp, { skus: result.skus, approval_ref: ref.value.trim() }, save);
+    });
+    card.append(el("div", { class: "actions" }, save,
+      el("span", { class: "hint", text: "The case resumes and builds the quote from these numbers." })), msg);
+    return card;
+  }
+
+  // Mirrors the server's checks so most mistakes are caught before the request is sent.
+  function collectPricing(rows, years) {
+    const errors = [], skus = [], seen = new Set();
+    if (!rows.length) errors.push("Add at least one SKU");
+    const bad = (input, text) => { input.classList.add("invalid"); errors.push(text); };
+    rows.forEach((r, i) => {
+      const id = r.id.value.trim(), label = id || `Row ${i + 1}`;
+      if (!id) bad(r.id, `${label}: SKU ID is required`);
+      else if (seen.has(id)) bad(r.id, `${id}: listed more than once`);
+      seen.add(id);
+      const qty = toNum(r.qty.value), list = toNum(r.list.value);
+      if (!(Number.isInteger(qty) && qty >= 1)) bad(r.qty, `${label}: quantity must be a whole number of at least 1`);
+      if (!(list > 0)) bad(r.list, `${label}: list price must be greater than 0`);
+      const discounts = r.disc.map((input) => {
+        const d = toNum(input.value);
+        if (!(d >= 0 && d <= 100)) bad(input, `${label}: discount must be between 0 and 100`);
+        return d;
+      });
+      const line = { sku_id: id, sku_name: r.name.value.trim(), quantity: qty, list_price: list };
+      if (years > 1) line.year_discounts = discounts; else line.discount = discounts[0];
+      skus.push(line);
+    });
+    return { errors: [...new Set(errors)], skus };
   }
 
   // ---- quote review ----
