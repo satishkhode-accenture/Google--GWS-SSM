@@ -118,24 +118,20 @@ def _pos_int(value: Any) -> int | None:
     return None
 
 
-def pricing_context(state: RenewalState) -> dict[str, Any]:
-    """What the analyst needs to enter Skyvine-approved pricing, with suggested starting rows.
+def _suggest_rows(state: RenewalState, earlier: list[tuple[str, list[Any]]]) -> list[dict[str, Any]]:
+    """Starting SKU rows for a pricing screen, de-duplicated by SKU ID.
 
-    Suggestions come from, in order: the previous pricing entered for this case (e.g. after a quote
-    was sent back), then the SKUs the intake agent read from the customer's documents. The prior
-    contract's per-SKU discounts are offered as a starting discount. Nothing here is authoritative;
-    the analyst confirms every number.
+    ``earlier`` holds ``(source label, rows)`` pairs in priority order (the first source to name a
+    SKU wins); the SKUs the intake agent read from the customer's documents come last. The prior
+    contract's discount for a SKU is the fallback starting discount.
     """
-    baseline = state.prior_contract
-    term = baseline.term_months if baseline else 12
-    baseline_discounts = dict(baseline.discounts) if baseline else {}
-
+    baseline_discounts = dict(state.prior_contract.discounts) if state.prior_contract else {}
     rows: dict[str, dict[str, Any]] = {}
 
     def add_row(sku_id: Any, name: Any, qty: Any, source: str, **extra: Any) -> None:
         if not isinstance(sku_id, str) or not sku_id.strip() or sku_id in rows:
             return
-        # Stored year discounts are [{"discount": x}, ...] (the quote builder's shape); the screen wants numbers.
+        # Stored year discounts may be [{"discount": x}, ...] (the quote builder's shape); screens want numbers.
         yearly = [y.get("discount") if isinstance(y, dict) else y for y in extra.get("year_discounts") or []]
         rows[sku_id] = {
             "sku_id": sku_id.strip(),
@@ -147,22 +143,49 @@ def pricing_context(state: RenewalState) -> dict[str, Any]:
             "source": source,
         }
 
-    previous = next(
-        (c for c in reversed(state.checkpoints)
-         if c.type == CheckpointType.SKYVINE_PRICING and c.decision and c.decision.get("skus")),
-        None,
-    )
-    if previous:
-        for s in previous.decision["skus"]:
-            add_row(s.get("sku_id"), s.get("sku_name"), s.get("quantity"), "previous entry",
-                    list_price=s.get("list_price"), discount=s.get("discount"),
-                    year_discounts=s.get("year_discounts"))
+    for label, items in earlier:
+        for s in items:
+            if isinstance(s, dict):
+                add_row(s.get("sku_id"), s.get("sku_name"), s.get("quantity"), label,
+                        list_price=s.get("list_price"), discount=s.get("discount"),
+                        year_discounts=s.get("year_discounts"))
 
     for d in state.case.documents:
         skus = d.extracted_fields.get("skus")
         for s in skus if isinstance(skus, list) else []:
             if isinstance(s, dict):
                 add_row(s.get("sku_id"), s.get("sku_name"), s.get("quantity"), f"document {d.doc_id}")
+    return list(rows.values())
+
+
+def _confirmed_pricing_rows(state: RenewalState) -> list[Any]:
+    confirmed = state.case.metadata.get("confirmed_pricing")
+    skus = confirmed.get("skus") if isinstance(confirmed, dict) else None
+    return skus if isinstance(skus, list) else []
+
+
+def pricing_context(state: RenewalState) -> dict[str, Any]:
+    """What the analyst needs to enter Skyvine-approved pricing, with suggested starting rows.
+
+    Suggestions come from, in order: the previous pricing entered for this case (e.g. after a quote
+    was sent back), the pricing confirmed with the sales specialist, then the SKUs the intake agent
+    read from the customer's documents. The prior contract's per-SKU discounts are offered as a
+    starting discount. Nothing here is authoritative; the analyst confirms every number.
+    """
+    baseline = state.prior_contract
+    term = baseline.term_months if baseline else 12
+    baseline_discounts = dict(baseline.discounts) if baseline else {}
+
+    earlier: list[tuple[str, list[Any]]] = []
+    previous = next(
+        (c for c in reversed(state.checkpoints)
+         if c.type == CheckpointType.SKYVINE_PRICING and c.decision and c.decision.get("skus")),
+        None,
+    )
+    if previous:
+        earlier.append(("previous entry", previous.decision["skus"]))
+    earlier.append(("pricing confirmed with sales", _confirmed_pricing_rows(state)))
+    suggested_rows = _suggest_rows(state, earlier)
 
     sent_back = next(
         (c.decision["note"] for c in reversed(state.checkpoints)
@@ -176,8 +199,31 @@ def pricing_context(state: RenewalState) -> dict[str, Any]:
         "partner_margin": baseline.partner_margin if baseline else None,
         "current_contract_id": baseline.subscription_id if baseline else None,
         "baseline_discounts": baseline_discounts,
-        "suggested": list(rows.values()),
+        "suggested": suggested_rows,
         "sent_back_note": sent_back,
+    }
+
+
+def pricing_confirm_context(state: RenewalState) -> dict[str, Any]:
+    """What the analyst needs to confirm year-by-year pricing with the sales specialist.
+
+    Starting rows come from any earlier confirmation, then the SKUs read from the customer's
+    documents (with the prior contract's discount as the first-year starting point; later years are
+    left for the analyst, who must get them from sales).
+    """
+    b = state.prior_contract
+    term = b.term_months if b else 12
+    return {
+        "sales_specialist_email": state.case.sales_specialist_email,
+        "channel": str(state.case.channel),
+        "term_months": term,
+        "years": max(term // 12, 1),
+        "plan": b.plan if b else None,
+        "current_contract_id": b.subscription_id if b else None,
+        "partner_margin": b.partner_margin if b else None,
+        "baseline_discounts": dict(b.discounts) if b else {},
+        "baseline_conflicts_open": bool(state.open_checkpoints(CheckpointType.BASELINE_CONFLICTS)),
+        "suggested": _suggest_rows(state, [("earlier confirmation", _confirmed_pricing_rows(state))]),
     }
 
 
@@ -270,6 +316,9 @@ def queue_item(state: RenewalState) -> dict[str, Any]:
         "skyvine_request_text": state.skyvine_request_text,
         "pricing": pricing_context(state) if state.open_checkpoints(CheckpointType.SKYVINE_PRICING) else None,
         "baseline": baseline_view(state) if state.open_checkpoints(CheckpointType.BASELINE_CONFLICTS) else None,
+        "pricing_confirm": (
+            pricing_confirm_context(state) if state.open_checkpoints(CheckpointType.PRICING_CONFIRM) else None
+        ),
     }
 
 
@@ -591,7 +640,67 @@ def _decide_baseline(state: RenewalState, cp: Checkpoint, decision: dict[str, An
     }
 
 
+CONFIRM_METHODS = ("chat", "email", "call", "meeting", "other")
+
+
+def _decide_pricing_confirm(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
+    """Record that year-by-year pricing was confirmed with the sales specialist, and what it was.
+
+    ``{"confirmed": true, "confirmed_with": email, "method": "chat|email|call|meeting|other",
+    "skus": [{"sku_id", "sku_name"?, "quantity", "discounts": [one % per contract year]}],
+    "notes"?}``. The result is kept in ``case.metadata["confirmed_pricing"]`` and offered as
+    starting rows on the Skyvine pricing screen. It does not itself change what is sent to Vector.
+    """
+    if decision.get("confirmed") is not True:
+        raise ValueError("Confirm that you checked these figures with the sales specialist")
+    who = _text(decision.get("confirmed_with"))
+    if not who or not _EMAIL_RE.match(who):
+        raise ValueError("Enter the sales specialist's email address")
+    method = _text(decision.get("method"))
+    if method not in CONFIRM_METHODS:
+        raise ValueError(f"Say how it was confirmed: {', '.join(CONFIRM_METHODS)}")
+    notes = _text(decision.get("notes"))
+    if len(notes) > 2000:
+        raise ValueError("Notes are too long (2000 characters at most)")
+
+    rows = decision.get("skus")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Add at least one SKU")
+    years = max((state.prior_contract.term_months if state.prior_contract else 12) // 12, 1)
+
+    confirmed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, r in enumerate(rows, 1):
+        if not isinstance(r, dict):
+            raise ValueError(f"Row {i}: invalid entry")
+        sku_id = _text(r.get("sku_id"))
+        if not sku_id:
+            raise ValueError(f"Row {i}: SKU ID is required")
+        if sku_id in seen:
+            raise ValueError(f"{sku_id}: listed more than once")
+        seen.add(sku_id)
+        qty = r.get("quantity")
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or not float(qty).is_integer() or qty < 1:
+            raise ValueError(f"{sku_id}: quantity must be a whole number of at least 1")
+        discounts = r.get("discounts")
+        if not isinstance(discounts, list) or len(discounts) != years:
+            raise ValueError(f"{sku_id}: enter {years} yearly discount(s) to match the {years * 12}-month term")
+        values = [_number(d, sku_id, "discount", 0, 100) for d in discounts]
+        confirmed.append({
+            "sku_id": sku_id,
+            "sku_name": _text(r.get("sku_name")) or sku_id,
+            "quantity": int(qty),
+            "discount": values[0],
+            "year_discounts": values,
+        })
+
+    record = {"skus": confirmed, "confirmed_with": who, "method": method, "notes": notes}
+    state.case.metadata["confirmed_pricing"] = record
+    return record
+
+
 _DECISIONS: dict[CheckpointType, Callable[[RenewalState, Checkpoint, dict[str, Any]], dict[str, Any]]] = {
+    CheckpointType.PRICING_CONFIRM: _decide_pricing_confirm,
     CheckpointType.BASELINE_CONFLICTS: _decide_baseline,
     CheckpointType.ENTITY_CHOICE: _decide_entity,
     CheckpointType.QUOTE_REVIEW: _decide_quote_review,

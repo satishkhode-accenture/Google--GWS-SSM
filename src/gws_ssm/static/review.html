@@ -372,9 +372,11 @@
     const hasOwnCard = (c) => c.type === "entity_choice"
       || (c.type === "quote_review" && it.quote)
       || (c.type === "skyvine_pricing" && it.pricing)
-      || (c.type === "baseline_conflicts" && it.baseline);
+      || (c.type === "baseline_conflicts" && it.baseline)
+      || (c.type === "pricing_confirm" && it.pricing_confirm);
     const tasks = it.checkpoints.filter((c) => !hasOwnCard(c));
     for (const cp of it.checkpoints.filter((c) => c.type === "baseline_conflicts" && it.baseline)) host.append(renderBaseline(it, cp));
+    for (const cp of it.checkpoints.filter((c) => c.type === "pricing_confirm" && it.pricing_confirm)) host.append(renderPricingConfirm(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "skyvine_pricing" && it.pricing)) host.append(renderSkyvinePricing(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "entity_choice")) host.append(renderEntityChoice(it, cp));
     for (const cp of it.checkpoints.filter((c) => c.type === "quote_review" && it.quote)) host.append(renderQuoteReview(it, cp));
@@ -659,6 +661,108 @@
 
   // ---- Skyvine pricing ----
   const toNum = (text) => (String(text).trim() === "" ? NaN : Number(text));
+
+  // ---- pricing confirmation with the sales specialist ----
+  function renderPricingConfirm(it, cp) {
+    const ctx = it.pricing_confirm, years = ctx.years;
+    const card = el("div", { class: "card" }, el("h2", { text: "Confirm the pricing with the sales specialist" }));
+    if (ctx.baseline_conflicts_open) {
+      card.append(el("div", { class: "notice", text: "The baseline conflicts for this case are still open. You can record this now, "
+        + "but the case won't move on until the baseline is confirmed too." }));
+    }
+    card.append(el("dl", { class: "summary" }, [
+      kv("Sales specialist", ctx.sales_specialist_email), kv("Term", `${ctx.term_months} months (${years} contract year${years === 1 ? "" : "s"})`),
+      kv("Channel", ctx.channel), kv("Plan", ctx.plan),
+      kv("Partner margin", ctx.partner_margin != null ? ctx.partner_margin + "%" : null), kv("Current contract", ctx.current_contract_id),
+    ].flat()));
+    card.append(el("div", { class: "hint", text: "Agree the quantity and the discount for each contract year with the sales specialist, "
+      + "then record it here. List prices come later, with the Skyvine approval." }));
+
+    const rows = [], tbody = el("tbody");
+    const input = (value, label) => {
+      const i = el("input", { type: "text", inputmode: "decimal", autocomplete: "off", "aria-label": label });
+      i.value = value === null || value === undefined ? "" : String(value);
+      i.addEventListener("input", () => i.classList.remove("invalid"));
+      return i;
+    };
+    function addRow(s) {
+      s = s || {};
+      const r = { id: input(s.sku_id, "SKU ID"), name: input(s.sku_name, "SKU name"), qty: input(s.quantity, "Quantity"), disc: [] };
+      const given = Array.isArray(s.year_discounts) && s.year_discounts.length ? s.year_discounts : [s.discount];
+      for (let y = 0; y < years; y++) r.disc.push(input(given[y], years > 1 ? `Discount % year ${y + 1}` : "Discount %"));
+      const prior = ctx.baseline_discounts[s.sku_id];
+      const notes = [prior != null ? `prior contract: ${prior}%` : null, s.source ? "from " + s.source : null].filter(Boolean);
+      const remove = el("button", { type: "button", "aria-label": "Remove SKU", text: "✕" });
+      r.tr = el("tr", {}, [
+        el("td", {}, r.id, notes.length ? el("div", { class: "hint", text: notes.join(" · ") }) : null),
+        el("td", {}, r.name), el("td", {}, r.qty), el("td", {}, el("div", { class: "yd" }, r.disc)), el("td", {}, remove),
+      ]);
+      remove.addEventListener("click", () => { rows.splice(rows.indexOf(r), 1); r.tr.remove(); });
+      rows.push(r); tbody.append(r.tr);
+    }
+    const heads = ["SKU ID", "Name", "Qty", years > 1 ? "Discount % per year" : "Discount %", ""];
+    card.append(el("div", { class: "scroll-x" }, el("table", { class: "pricing" },
+      el("thead", {}, el("tr", {}, heads.map((h) => el("th", { text: h })))), tbody)));
+    for (const s of ctx.suggested) addRow(s);
+    if (!ctx.suggested.length) addRow();
+    const addBtn = el("button", { type: "button", text: "+ Add SKU" });
+    addBtn.addEventListener("click", () => addRow());
+    card.append(el("div", { class: "actions" }, addBtn));
+    if (ctx.suggested.length) {
+      card.append(el("div", { class: "hint", text: "SKUs and quantities are suggestions from the customer's documents, and the first-year discount "
+        + "is the prior contract's. Later years are blank: they have to come from sales." }));
+    }
+
+    card.append(el("h3", { text: "How it was confirmed" }));
+    const who = el("input", { type: "email", "aria-label": "Sales specialist email", placeholder: "sales specialist's email", autocomplete: "off" });
+    who.value = ctx.sales_specialist_email || "";
+    const method = el("select", { "aria-label": "How it was confirmed" },
+      ["", "chat", "email", "call", "meeting", "other"].map((v) => el("option", { value: v, text: v || "Choose…" })));
+    const notes = el("textarea", { "aria-label": "Notes", rows: "3", placeholder: "Notes (optional): what was agreed, where the thread is" });
+    card.append(el("div", { class: "bgrid" },
+      el("label", { class: "brow" }, el("span", { text: "Confirmed with *" }), who),
+      el("label", { class: "brow" }, el("span", { text: "How *" }), method)), notes);
+
+    const ack = el("input", { type: "checkbox" });
+    card.append(el("label", { class: "ack" }, ack, " I've confirmed these figures with the sales specialist."));
+
+    const msg = el("div", { class: "hint err", role: "alert" });
+    const save = el("button", { class: "primary", type: "button", text: "Confirm pricing" });
+    save.addEventListener("click", () => {
+      const out = collectConfirmation(rows, years);
+      const errors = out.errors.slice();
+      if (!who.value.trim() || !who.checkValidity()) errors.push("Enter the sales specialist's email");
+      if (!method.value) errors.push("Say how it was confirmed");
+      if (!ack.checked) errors.push("Tick the box to confirm you checked with sales");
+      msg.textContent = [...new Set(errors)].slice(0, 4).join(" · ");
+      if (errors.length) return;
+      resolveCheckpoint(it, cp, { confirmed: true, confirmed_with: who.value.trim(), method: method.value,
+        skus: out.skus, notes: notes.value.trim() }, save);
+    });
+    card.append(el("div", { class: "actions" }, save,
+      el("span", { class: "hint", text: "This is recorded for the audit trail and pre-fills the Skyvine pricing step." })), msg);
+    return card;
+  }
+
+  function collectConfirmation(rows, years) {
+    const errors = [], skus = [], seen = new Set();
+    if (!rows.length) errors.push("Add at least one SKU");
+    const bad = (i, text) => { i.classList.add("invalid"); errors.push(text); };
+    rows.forEach((r, n) => {
+      const id = r.id.value.trim(), label = id || `Row ${n + 1}`, qty = toNum(r.qty.value);
+      if (!id) bad(r.id, `${label}: SKU ID is required`);
+      else if (seen.has(id)) bad(r.id, `${id}: listed more than once`);
+      seen.add(id);
+      if (!(Number.isInteger(qty) && qty >= 1)) bad(r.qty, `${label}: quantity must be a whole number of at least 1`);
+      const discounts = r.disc.map((i) => {
+        const d = toNum(i.value);
+        if (!(d >= 0 && d <= 100)) bad(i, `${label}: enter a discount between 0 and 100 for each year`);
+        return d;
+      });
+      skus.push({ sku_id: id, sku_name: r.name.value.trim(), quantity: qty, discounts });
+    });
+    return { errors, skus };
+  }
 
   function renderSkyvinePricing(it, cp) {
     const ctx = it.pricing;

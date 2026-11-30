@@ -189,7 +189,12 @@ async def test_resolved_pricing_moves_the_case_on_to_the_opportunity_stage(orch)
     await o._stage_pricing(s)
     (cp,) = s.open_checkpoints(CheckpointType.PRICING_CONFIRM)
 
-    apply_checkpoint_decision(s, cp.id, {}, "a@x.com")
+    apply_checkpoint_decision(
+        s, cp.id,
+        {"confirmed": True, "confirmed_with": "sales@x.com", "method": "chat",
+         "skus": [{"sku_id": "GWS-BS", "quantity": 5, "discounts": [20]}]},
+        "a@x.com",
+    )
     await o._stage_pricing(s)
 
     assert s.stage == RenewalStage.QUOTE  # pricing -> opportunity -> (auto-resolved) quote
