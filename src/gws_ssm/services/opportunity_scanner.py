@@ -15,7 +15,7 @@ from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.models.case import CaseStatus, Channel, RenewalCase
-from gws_ssm.models.renewal_state import RenewalStage, RenewalState
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,11 @@ class OpportunityScanner:
                 case=case,
                 shadow_mode=_settings.shadow_mode,
             )
-            await self._store.save(state)
+            try:
+                await self._store.save(state)
+            except CaseConflictError:
+                logger.info("Scanner: case %s was opened by someone else meanwhile; skipping", case_id)
+                continue
             new_case_ids.append(case_id)
 
             await self._audit.log(

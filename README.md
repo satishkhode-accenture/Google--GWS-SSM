@@ -330,6 +330,20 @@ With `google-adk` installed, [`tests/test_llm.py`](tests/test_llm.py) also runs 
 **real** ADK with only the model faked (13 extra tests, skipped otherwise). Run the suite both with
 and without it before relying on a change to how agents are called.
 
+## Concurrent edits
+
+Each case document carries a `version`. `StateStore.save` runs in a Firestore transaction and refuses
+(`CaseConflictError`) a save whose version is not the stored one, then bumps it. So an analyst decision
+and an orchestrator run can no longer overwrite each other:
+
+- The review endpoints answer **409** ("changed while you were working — reload"); nothing is written.
+- `RenewalOrchestrator.run` reloads and starts again (up to 3 attempts) instead of recording an error.
+- The scanner skips a case someone else opened first.
+
+Not covered: Vector/Chat calls made before a refused save (quote submit, close-out post) are not rolled
+back, so retrying that click can repeat them. The conflict window is small but not zero. The conflict
+logic is tested against a fake store; the Firestore transaction itself has not run against real Firestore.
+
 ## Known limitations
 
 - The `VECTOR_SEARCH` SQL and the BigQuery load/delete flow are covered by mocked-client tests

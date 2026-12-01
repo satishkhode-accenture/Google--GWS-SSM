@@ -1,0 +1,192 @@
+"""Two writers on one case: the later save must be refused, never silently overwrite the earlier one.
+
+Regression: ``StateStore.save`` was a blind ``set``. An analyst decision saved while the orchestrator
+was mid-run (it holds a copy loaded earlier and saves it back) was wiped out by the orchestrator's save.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import types
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import gws_ssm
+from gws_ssm.models.case import RenewalCase
+from gws_ssm.models.checkpoint import CheckpointType
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState, check_version
+from gws_ssm.review import build_router
+
+SRC = Path(gws_ssm.__file__).parent
+
+
+class VersionedStore:
+    """Same contract as StateStore: copies in and out, refuses a save from a stale copy."""
+
+    def __init__(self, *states: RenewalState) -> None:
+        self.docs = {s.case_id: s.model_dump(mode="json") for s in states}
+
+    async def load(self, case_id):
+        d = self.docs.get(case_id)
+        return RenewalState.model_validate(d) if d else None
+
+    async def save(self, state):
+        stored = self.docs.get(state.case_id)
+        check_version(state.case_id, None if stored is None else stored.get("version", 0), state.version)
+        data = state.model_dump(mode="json")
+        data["version"] = state.version + 1
+        self.docs[state.case_id] = data
+        state.version += 1
+
+    async def list_with_pending(self):
+        return [RenewalState.model_validate(d) for d in self.docs.values()]
+
+
+def make_state(case_id="c1", **kw) -> RenewalState:
+    return RenewalState(case_id=case_id, case=RenewalCase(case_id=case_id, domain="acme.com", customer_name="Acme"), **kw)
+
+
+# ── the rule ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("stored, expected", [(None, 0), (0, 0), (7, 7)])
+def test_a_save_from_the_current_version_is_allowed(stored, expected):
+    check_version("c1", stored, expected)
+
+
+@pytest.mark.parametrize("stored, expected", [(1, 0), (8, 7), (0, 3), (None, 2)])
+def test_a_save_from_any_other_version_is_refused(stored, expected):
+    with pytest.raises(CaseConflictError):
+        check_version("c1", stored, expected)
+
+
+def test_a_document_saved_before_versions_existed_counts_as_version_zero():
+    d = make_state().model_dump(mode="json")
+    d.pop("version")
+    assert RenewalState.model_validate(d).version == 0
+
+
+# ── the store contract ───────────────────────────────────────────────────────
+
+async def test_second_save_from_a_stale_copy_is_refused_and_the_first_survives():
+    store = VersionedStore(make_state())
+    analyst, orchestrator = await store.load("c1"), await store.load("c1")
+
+    analyst.add_checkpoint(CheckpointType.TASK, "analyst change")
+    await store.save(analyst)
+
+    orchestrator.stage = RenewalStage.PRICING
+    with pytest.raises(CaseConflictError):
+        await store.save(orchestrator)
+
+    saved = await store.load("c1")
+    assert saved.stage == RenewalStage.INTAKE and len(saved.checkpoints) == 1
+
+
+async def test_the_same_object_can_be_saved_repeatedly():
+    # The orchestrator saves one state object several times in a run.
+    store = VersionedStore(make_state())
+    s = await store.load("c1")
+    for stage in (RenewalStage.RESEARCH, RenewalStage.PRICING):
+        s.stage = stage
+        await store.save(s)
+    assert (await store.load("c1")).version == 2
+
+
+# ── the orchestrator ─────────────────────────────────────────────────────────
+
+@pytest.fixture
+def orchestrator_module(monkeypatch):
+    for name in ("agents", "connectors", "infra", "services"):
+        pkg = types.ModuleType(f"gws_ssm.{name}")
+        pkg.__path__ = [str(SRC / name)]  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, f"gws_ssm.{name}", pkg)
+    for name in (
+        "gws_ssm.agents.approval_drafter", "gws_ssm.agents.document_intake", "gws_ssm.agents.entity_resolver",
+        "gws_ssm.agents.reconciliation", "gws_ssm.agents.sales_comms", "gws_ssm.connectors.workspace",
+        "gws_ssm.infra.bigquery", "gws_ssm.infra.firestore", "gws_ssm.services.agreement_drafter",
+        "gws_ssm.services.approval_tracker", "gws_ssm.services.booking_monitor",
+        "gws_ssm.services.contract_fetcher", "gws_ssm.services.quote_builder",
+        "gws_ssm.services.quote_validator", "gws_ssm.services.skyvine_filler", "gws_ssm.services.stage_automator",
+    ):
+        monkeypatch.setitem(sys.modules, name, MagicMock())
+    for name in ("gws_ssm.orchestrator", "gws_ssm.orchestrator.renewal_orchestrator"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    return importlib.import_module("gws_ssm.orchestrator.renewal_orchestrator")
+
+
+def orchestrator(module, store):
+    o = module.RenewalOrchestrator.__new__(module.RenewalOrchestrator)
+    o._store, o._workspace, o._sales_comms = store, MagicMock(), MagicMock()
+    return o
+
+
+async def test_an_analyst_save_during_a_run_is_kept_and_the_run_starts_over(orchestrator_module):
+    store = VersionedStore(make_state())
+    o = orchestrator(orchestrator_module, store)
+    attempts = []
+
+    original = o._stage_intake
+
+    async def intake_with_analyst_interrupting_once(state):
+        attempts.append(state.version)
+        if len(attempts) == 1:  # the analyst saves while this run holds the old copy
+            other = await store.load("c1")
+            other.add_checkpoint(CheckpointType.TASK, "analyst change")
+            await store.save(other)
+        await original(state)
+
+    o._stage_intake = intake_with_analyst_interrupting_once
+    await o.run("c1")
+
+    saved = await store.load("c1")
+    assert [cp.title for cp in saved.checkpoints] == ["analyst change"]      # not overwritten
+    assert saved.stage == RenewalStage.RESEARCH                              # and the run still finished
+    assert attempts == [0, 1]
+
+
+async def test_a_conflict_is_not_recorded_as_a_case_error(orchestrator_module):
+    store = VersionedStore(make_state())
+    o = orchestrator(orchestrator_module, store)
+
+    async def always_conflicts(state):
+        raise CaseConflictError("changed")
+
+    o._stage_intake = always_conflicts
+    await o.run("c1")        # gives up after a few attempts without raising
+
+    saved = await store.load("c1")
+    assert saved.stage == RenewalStage.INTAKE and saved.audit_trail == []
+
+
+# ── the review endpoints ─────────────────────────────────────────────────────
+
+def test_resolving_a_checkpoint_on_a_case_that_just_changed_is_a_409_and_changes_nothing():
+    s = make_state()
+    s.add_checkpoint(CheckpointType.TASK, "do it", key="t")
+    store = VersionedStore(s)
+    real_load = store.load
+
+    async def load_then_someone_saves(case_id):
+        copy = await real_load(case_id)
+        rival = await real_load(case_id)
+        rival.add_audit("orchestrator", "tick")
+        await store.save(rival)             # lands after this request loaded its copy
+        return copy
+
+    store.load = load_then_someone_saves
+    app = FastAPI()
+    app.include_router(build_router(store))
+    cp_id = s.checkpoints[0].id
+
+    r = TestClient(app).post(f"/cases/c1/checkpoints/{cp_id}/resolve",
+                             json={"decision": {"done": True}, "analyst_email": "a@x.com"})
+
+    assert r.status_code == 409 and "changed while you were working" in r.json()["detail"]
+    saved = RenewalState.model_validate(store.docs["c1"])
+    assert [a.action for a in saved.audit_trail] == ["tick"]                 # rival's save intact
+    assert saved.open_checkpoints(CheckpointType.TASK)                        # analyst's not applied

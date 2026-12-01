@@ -31,7 +31,7 @@ from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.models.case import Channel
 from gws_ssm.models.checkpoint import CheckpointType
-from gws_ssm.models.renewal_state import RenewalStage, RenewalState
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState
 from gws_ssm.services.agreement_drafter import AgreementDrafter
 from gws_ssm.services.approval_tracker import ApprovalTracker
 from gws_ssm.services.booking_monitor import BookingMonitor
@@ -42,6 +42,8 @@ from gws_ssm.services.skyvine_filler import SkyvineRequestFiller
 from gws_ssm.services.stage_automator import StageAutomator
 
 logger = logging.getLogger(__name__)
+
+_MAX_ATTEMPTS = 3
 
 
 class RenewalOrchestrator:
@@ -70,11 +72,22 @@ class RenewalOrchestrator:
         self._booking_monitor = BookingMonitor()
 
     async def run(self, case_id: str) -> None:
-        state = await self._store.load(case_id)
-        if state is None:
-            logger.error("No state found for case %s", case_id)
-            return
+        """Advance the case. If an analyst saves it mid-run, the save is refused (never overwritten)
+        and the run starts again from what the analyst saved."""
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            state = await self._store.load(case_id)
+            if state is None:
+                logger.error("No state found for case %s", case_id)
+                return
+            try:
+                await self._run_once(state)
+                return
+            except CaseConflictError as exc:
+                logger.warning("Case %s changed during run (attempt %d/%d): %s", case_id, attempt, _MAX_ATTEMPTS, exc)
+        logger.error("Case %s kept changing under the orchestrator; giving up until the next trigger", case_id)
 
+    async def _run_once(self, state: RenewalState) -> None:
+        case_id = state.case_id
         logger.info("Orchestrator: processing case %s at stage %s", case_id, state.stage)
 
         try:
@@ -96,6 +109,8 @@ class RenewalOrchestrator:
                 await self._stage_close(state)
             else:
                 logger.info("Case %s is in terminal stage %s", case_id, state.stage)
+        except CaseConflictError:
+            raise  # not a failure of the case: run() reloads and tries again
         except Exception as exc:
             logger.exception("Orchestrator error for case %s: %s", case_id, exc)
             state.stage = RenewalStage.ERROR

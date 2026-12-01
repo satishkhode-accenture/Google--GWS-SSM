@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from gws_ssm.models.case import CaseStatus, Channel
 from gws_ssm.models.checkpoint import Checkpoint, CheckpointType
-from gws_ssm.models.renewal_state import RenewalStage, RenewalState
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState
 
 logger = logging.getLogger(__name__)
 
@@ -930,6 +930,17 @@ def apply_checkpoint_decision(
 # ── Router ────────────────────────────────────────────────────────────────────
 
 
+async def _save_or_409(store: _Store, state: RenewalState) -> None:
+    """Save the analyst's change; if the case moved on meanwhile, refuse rather than overwrite it."""
+    try:
+        await store.save(state)
+    except CaseConflictError as e:
+        raise HTTPException(
+            status_code=409,
+            detail="This case was changed while you were working on it. Reload it and try again.",
+        ) from e
+
+
 def build_router(
     store: _Store,
     run_case: Callable[[str], Awaitable[None]] | None = None,
@@ -967,7 +978,7 @@ def build_router(
             raise HTTPException(status_code=404, detail=str(e.args[0])) from e
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
-        await store.save(state)
+        await _save_or_409(store, state)
         if run_case and not any(d.doubtful_fields for d in state.case.documents):
             background_tasks.add_task(run_case, case_id)  # nothing left to review: move on
         return {"case_id": case_id, **result, "pending_items": state.analyst_pending_items}
@@ -1022,7 +1033,7 @@ def build_router(
         if cp.type == CheckpointType.CLOSE_OUT:
             state.add_audit("analyst", "case_closed", source_ref=state.case_id, by=payload.analyst_email)
 
-        await store.save(state)
+        await _save_or_409(store, state)
         if run_case:
             background_tasks.add_task(run_case, case_id)
         return {

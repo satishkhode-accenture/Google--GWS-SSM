@@ -13,6 +13,26 @@ from .checkpoint import Checkpoint, CheckpointStatus, CheckpointType
 from .quote import RenewalQuote
 
 
+class CaseConflictError(Exception):
+    """The case was changed by someone else after it was loaded, so this save was refused."""
+
+
+def check_version(case_id: str, stored: int | None, expected: int) -> None:
+    """Optimistic-lock rule used by the state store.
+
+    ``stored`` is the version in the database (``None`` when there is no document yet); ``expected`` is
+    the version the caller loaded (0 for a case that has never been saved). Documents written before
+    versions existed count as version 0.
+    """
+    if stored is None:
+        if expected != 0:
+            raise CaseConflictError(f"Case {case_id} no longer exists")
+    elif stored != expected:
+        raise CaseConflictError(
+            f"Case {case_id} was changed by someone else (saved version {stored}, you loaded {expected})"
+        )
+
+
 class RenewalStage(StrEnum):
     """Coarse workflow stage — drives orchestrator routing."""
 
@@ -52,6 +72,7 @@ class RenewalState(BaseModel):
     provisioning_ok: bool | None = None
     audit_trail: list[AuditEntry] = Field(default_factory=list)
     shadow_mode: bool = True
+    version: int = 0  # bumped by every save; a save from a stale copy is refused (see check_version)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 

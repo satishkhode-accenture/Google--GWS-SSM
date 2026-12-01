@@ -13,7 +13,7 @@ from typing import Any
 from google.cloud import firestore
 
 from gws_ssm.config import get_settings
-from gws_ssm.models.renewal_state import RenewalState
+from gws_ssm.models.renewal_state import RenewalState, check_version
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +38,31 @@ class StateStore:
         return RenewalState.model_validate(doc.to_dict())
 
     async def save(self, state: RenewalState) -> None:
+        """Write the case only if nobody else saved it since it was loaded.
+
+        Raises ``CaseConflictError`` otherwise; the caller reloads and redoes its change. On success
+        ``state.version`` is advanced so the same object can be saved again.
+        """
+        expected = state.version
         state.updated_at = datetime.utcnow()
-        await self._ref(state.case_id).set(state.model_dump(mode="json"))
-        logger.debug("Saved state for case %s (stage=%s)", state.case_id, state.stage)
+        data = state.model_dump(mode="json")
+        data["version"] = expected + 1
+        ref = self._ref(state.case_id)
+
+        @firestore.async_transactional
+        async def commit(transaction: Any) -> None:
+            snap = await ref.get(transaction=transaction)
+            stored = int((snap.to_dict() or {}).get("version") or 0) if snap.exists else None
+            check_version(state.case_id, stored, expected)
+            transaction.set(ref, data)
+
+        await commit(self._db.transaction())
+        state.version = expected + 1
+        logger.debug("Saved state for case %s (stage=%s, v%d)", state.case_id, state.stage, state.version)
 
     async def update_field(self, case_id: str, **fields: Any) -> None:
         fields["updated_at"] = datetime.utcnow().isoformat()
+        fields["version"] = firestore.Increment(1)  # a write that skips the version would defeat the lock
         await self._ref(case_id).update(fields)
 
     async def list_with_pending(self) -> list[RenewalState]:
