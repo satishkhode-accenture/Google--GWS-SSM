@@ -50,6 +50,7 @@ def test_context_collects_the_case_ids_and_the_draft():
         "domain": "acme.com", "customer_name": "Acme", "opportunity_id": "OPP-1", "quote_id": "Q-1",
         "agreement_id": "AGR-1", "order_id": "ORD-7", "skyvine_request_id": "SV-1", "provisioning_ok": True,
         "term_months": 24, "total_value": 138240.0, "has_chat_space": True, "draft_message": DRAFT,
+        "simulated": False,
     }
 
 

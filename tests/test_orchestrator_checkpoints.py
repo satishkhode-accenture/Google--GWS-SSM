@@ -16,8 +16,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import gws_ssm
-from gws_ssm.models.case import RenewalCase
+from gws_ssm.models.case import Channel, RenewalCase
 from gws_ssm.models.checkpoint import CheckpointType
+from gws_ssm.models.quote import RenewalQuote
 from gws_ssm.models.renewal_state import RenewalStage, RenewalState
 from gws_ssm.review import apply_checkpoint_decision
 
@@ -545,6 +546,7 @@ def close_orch(orch, monitor_result: dict):
 
 def close_state() -> RenewalState:
     s = state_at(RenewalStage.CLOSE)
+    s.shadow_mode = False        # the real path: booking and provisioning are polled
     s.case.quote_id = "Q-1"
     s.case.opportunity_id = "OPP-1"
     return s
@@ -589,6 +591,7 @@ async def test_closing_out_finishes_the_case_and_stops_all_further_monitoring(or
 
     o, s = close_orch(orch, PROVISIONED), close_state()
     s.case.chat_space_id = "spaces/AAA"
+    o._workspace = SimpleNamespace(send_chat_message=Counter({}))
     await o._stage_close(s)
     (cp,) = s.open_checkpoints(CheckpointType.CLOSE_OUT)
 
@@ -600,8 +603,63 @@ async def test_closing_out_finishes_the_case_and_stops_all_further_monitoring(or
     assert o._booking_monitor.check_booking.calls == 1 and s.open_checkpoints() == []
 
 
-async def test_shadow_case_without_a_vector_quote_is_not_polled(orch):
+async def test_shadow_case_is_not_polled_but_still_gets_a_close_out_task(orch):
+    # Regression: with no Vector quote there was nothing to poll and nothing was raised, so a shadow
+    # case sat in CLOSE forever and could never be finished.
     o, s = close_orch(orch, PROVISIONED), close_state()
     s.shadow_mode, s.case.quote_id = True, None
     await o._stage_close(s)
-    assert o._booking_monitor.check_booking.calls == 0 and s.open_checkpoints() == []
+
+    assert o._booking_monitor.check_booking.calls == 0
+    (cp,) = s.open_checkpoints()
+    assert cp.type == CheckpointType.CLOSE_OUT and cp.payload["simulated"] is True
+    assert cp.payload["draft_message"] and s.provisioning_ok is None and s.booking_order_id is None
+    assert s.stage == RenewalStage.CLOSE
+    assert any(a.action == "close_out_simulated" for a in s.audit_trail)
+
+
+async def test_shadow_rerun_does_not_duplicate_the_close_out_task(orch):
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    s.shadow_mode = True
+    for _ in range(3):
+        await o._stage_close(s)
+    assert len(s.open_checkpoints(CheckpointType.CLOSE_OUT)) == 1
+
+
+async def test_shadow_close_out_can_be_finished_and_the_case_is_done(orch):
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    s.shadow_mode = True
+    await o._stage_close(s)
+    (cp,) = s.open_checkpoints()
+
+    apply_checkpoint_decision(s, cp.id, {"post_method": "manual", "vector_case_closed": True}, "a@x.com")
+    await o._stage_close(s)          # a later run must not raise the task again
+
+    assert s.stage == RenewalStage.DONE and s.open_checkpoints() == []
+
+
+async def test_shadow_case_moves_from_approval_to_agreement_without_polling(orch):
+    o = orch()
+    o._approval_tracker = SimpleNamespace(check=Counter({"approved": False}))
+    o._agreement_drafter = SimpleNamespace(draft=Counter({"status": "partner_notified"}))
+    s = state_at(RenewalStage.APPROVAL)
+    s.shadow_mode = True
+    s.quote = RenewalQuote(opportunity_id="OPP-1", domain="acme.com")
+    s.case.channel = Channel.RESELLER
+
+    await o._stage_approval(s)
+
+    assert o._approval_tracker.check.calls == 0
+    assert s.stage == RenewalStage.CLOSE
+    assert any(a.action == "approval_simulated" for a in s.audit_trail)
+
+
+async def test_a_real_case_still_waits_for_the_approval_it_is_polling(orch):
+    o = orch()
+    o._approval_tracker = SimpleNamespace(check=Counter({"approved": False}))
+    s = state_at(RenewalStage.APPROVAL)
+    s.shadow_mode = False
+
+    await o._stage_approval(s)
+
+    assert o._approval_tracker.check.calls == 1 and s.stage == RenewalStage.APPROVAL

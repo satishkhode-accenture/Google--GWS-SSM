@@ -680,7 +680,7 @@
       kv("Customer", c.customer_name), kv("Domain", c.domain),
       kv("Opportunity", c.opportunity_id), kv("Quote", c.quote_id),
       kv("Agreement", c.agreement_id), kv("Booking order", c.order_id),
-      kv("Skyvine request", c.skyvine_request_id), kv("Provisioning", c.provisioning_ok ? "complete" : "not confirmed"),
+      kv("Skyvine request", c.skyvine_request_id), kv("Provisioning", c.simulated ? "not applicable (shadow mode)" : c.provisioning_ok ? "complete" : "not confirmed"),
       kv("Term", c.term_months ? c.term_months + " months" : null), kv("First-year total", c.total_value != null ? num(c.total_value) : null),
     ].flat()));
 

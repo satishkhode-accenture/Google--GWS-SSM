@@ -98,6 +98,12 @@ which hid it from the queue, and the booking order ID is now saved on the case.
 In shadow mode the agreement stage now runs without a Vector quote ID (the drafter's shadow path
 doesn't call Vector); outside shadow mode a missing quote ID still stops it.
 
+A shadow case now runs all the way to the end. With nothing submitted there is no approval or
+provisioning to poll, so the approval stage advances at once (audit `approval_simulated`) and the
+close stage raises the close-out task straight away, marked `simulated` (audit `close_out_simulated`;
+the screen shows provisioning as "not applicable"). The analyst finishes it as usual; nothing is
+posted to Chat. Shadow runs therefore do not exercise the booking monitor or approval tracker.
+
 **Pricing confirmation** — a record that the year-by-year pricing was agreed with the sales
 specialist. The screen shows the specialist (from the Vector case), the term, plan, partner margin and
 current contract, then a table of SKUs with a quantity and one discount per contract year. Starting

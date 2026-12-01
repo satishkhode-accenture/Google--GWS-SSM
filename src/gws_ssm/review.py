@@ -835,6 +835,7 @@ def close_out_context(state: RenewalState) -> dict[str, Any]:
         "order_id": state.booking_order_id,
         "skyvine_request_id": state.case.skyvine_request_id,
         "provisioning_ok": bool(state.provisioning_ok),
+        "simulated": bool(cp and cp.payload.get("simulated")),   # shadow mode: nothing was provisioned
         "term_months": q.term_months if q else None,
         "total_value": q.total_value if q else None,
         "has_chat_space": bool(state.case.chat_space_id),

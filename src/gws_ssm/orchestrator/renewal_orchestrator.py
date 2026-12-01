@@ -333,6 +333,15 @@ class RenewalOrchestrator:
     # ── Approval ──────────────────────────────────────────────────────────────
 
     async def _stage_approval(self, state: RenewalState) -> None:
+        if state.shadow_mode:
+            # Nothing was submitted, so there is nothing in Vector or Skyvine to wait for. The analyst's
+            # approval of the quote review stands in for it; without this a shadow case stops here.
+            state.stage = RenewalStage.AGREEMENT
+            state.add_audit("orchestrator", "approval_simulated")
+            await self._store.save(state)
+            await self._stage_agreement(state)
+            return
+
         approval_status = await self._approval_tracker.check(state)
 
         if approval_status.get("approved"):
@@ -420,6 +429,10 @@ class RenewalOrchestrator:
         if state.open_checkpoints(CheckpointType.CLOSE_OUT):
             return  # provisioned; waiting for the analyst to post the update and close the Vector case
 
+        if state.shadow_mode:
+            await self._stage_close_shadow(state)
+            return
+
         if state.case.quote_id and state.booking_order_id is None:
             monitor_result = await self._booking_monitor.check_booking(
                 case_id=state.case_id,
@@ -449,6 +462,26 @@ class RenewalOrchestrator:
                 # The case is not done yet: it stays in CLOSE (and in the review queue) until the
                 # analyst finishes; resolving the close-out checkpoint marks it DONE / CLOSED.
 
+        await self._store.save(state)
+
+    async def _stage_close_shadow(self, state: RenewalState) -> None:
+        """Shadow mode has no booking or provisioning to observe, so go straight to the close-out task.
+
+        The analyst still walks the close-out screen (it never posts to Chat in shadow mode); the
+        checkpoint is marked ``simulated`` and provisioning is not claimed.
+        """
+        if not state.has_resolved(CheckpointType.CLOSE_OUT):
+            close_msg = await self._sales_comms.draft_milestone_update(
+                case_id=state.case_id,
+                milestone="close_out",
+                context={"domain": state.case.domain, "opportunity_id": state.case.opportunity_id},
+            )
+            state.add_checkpoint(
+                CheckpointType.CLOSE_OUT,
+                "Shadow mode: review the close-out update and close the case.",
+                payload={"draft_message": close_msg, "simulated": True},
+            )
+            state.add_audit("orchestrator", "close_out_simulated")
         await self._store.save(state)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
