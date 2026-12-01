@@ -55,6 +55,14 @@ contact ID can't be picked. The choice is saved to `case.metadata["entity_resolu
 orchestrator uses to create the Vector opportunity and the quote builder reads later; the agent is
 not asked again.
 
+The candidates come from the domain's past **stage-4 (closed) deals**, fetched with
+`VectorConnector.list_closed_deals` (not `list_renewal_opportunities`, which looks forward at stages
+0-2 and is the scanner's query). Only deals closed within the last 730 days count, newest first, and
+at most 20 go to the model. The resolver only auto-resolves when the model names a legal entity and
+contact that appear in one of those deals; otherwise (an invented ID, an unreadable answer, or no
+past deals at all, in which case the model is not asked) the analyst is asked and is offered one
+candidate per distinct entity and contact from the real deals.
+
 **Close-out** — raised once the booking monitor confirms provisioning. It shows the case's
 IDs (opportunity, quote, agreement, booking order, Skyvine request), the term and total, and two
 steps:

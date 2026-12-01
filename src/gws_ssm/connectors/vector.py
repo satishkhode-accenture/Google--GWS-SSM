@@ -60,6 +60,21 @@ class VectorConnector:
         return resp.json().get("opportunities", [])
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    async def list_closed_deals(self, domain: str, stage: str = "4") -> list[dict[str, Any]]:
+        """Past opportunities for one domain that reached ``stage`` (4 = closed).
+
+        This is not ``list_renewal_opportunities``: that one looks *forward* (contract ends within N
+        days) and is fixed to stages 0-2, so it can never return a closed deal. Any type of deal is
+        included, since a past new-business deal names the same legal entity and contact.
+        The ``domain`` and ``stage`` query parameters are assumed to behave like the ones the other
+        calls here already use; callers should still check ``domain`` and ``stage`` on the results.
+        """
+        client = await self._client_()
+        resp = await client.get("/opportunities", params={"domain": domain, "stage": stage})
+        resp.raise_for_status()
+        return resp.json().get("opportunities", [])
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
     async def get_opportunity(self, opp_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/opportunities/{opp_id}")
