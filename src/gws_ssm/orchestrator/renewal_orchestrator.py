@@ -50,6 +50,14 @@ logger = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 3
 
 
+def _quote_rounds(state: RenewalState) -> int:
+    """How many times the quote was sent back: a quote built after that is a new one, even for the same pricing."""
+    return sum(
+        1 for c in state.checkpoints
+        if c.type == CheckpointType.QUOTE_REVIEW and (c.decision or {}).get("action") == "send_back"
+    )
+
+
 def _digest(value: Any) -> str:
     """Short fingerprint of some inputs, so a call made for different inputs is a different effect."""
     return hashlib.sha1(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:12]
@@ -272,7 +280,7 @@ class RenewalOrchestrator:
         # Draft approval texts
         quote_placeholder, _ = await once(
             self._store, state,
-            effect_key("build_quote", state.case.opportunity_id, _digest(approved_skus)),
+            effect_key("build_quote", state.case.opportunity_id, _digest(approved_skus), _quote_rounds(state)),
             lambda: self._quote_builder.build(
                 case_id=state.case_id,
                 opportunity_id=state.case.opportunity_id or "",

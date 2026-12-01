@@ -336,6 +336,16 @@ With `google-adk` installed, [`tests/test_llm.py`](tests/test_llm.py) also runs 
 **real** ADK with only the model faked (13 extra tests, skipped otherwise). Run the suite both with
 and without it before relying on a change to how agents are called.
 
+## Replaced quotes and agreements
+
+Sending a quote back for new pricing, or re-drafting an agreement, replaces something already created in
+Vector. The connector has no cancel call, so the old one is tracked instead of forgotten: the analyst
+gets a "Withdraw the superseded quote/agreement ... in Vector" task under Pending tasks, and the
+close-out screen refuses to finish the case until those tasks are marked done. Sending a quote back also
+clears the case's quote ID, and a quote rebuilt afterwards is always a new one, even for identical
+pricing. Shadow mode creates nothing, so it flags nothing. Withdrawing is still manual: add
+`cancel_quote` / `void_agreement` calls once Vector's API for them is known.
+
 ## Concurrent edits
 
 Each case document carries a `version`. `StateStore.save` runs in a Firestore transaction and refuses

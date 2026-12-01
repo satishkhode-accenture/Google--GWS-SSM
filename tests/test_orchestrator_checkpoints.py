@@ -314,6 +314,32 @@ async def test_sent_back_quote_is_rebuilt_only_after_new_pricing(orch):
     assert s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
 
 
+async def test_a_quote_sent_back_and_re_entered_with_the_same_pricing_is_still_a_new_quote(orch):
+    # The effects ledger would otherwise hand back the quote the analyst was just told to withdraw.
+    from gws_ssm.review import apply_checkpoint_decision
+
+    o, s = orch(), quote_state()
+    s.shadow_mode = False
+    quotes = iter([RenewalQuote(quote_id="Q-1", opportunity_id="OPP-1", domain="acme.com"),
+                   RenewalQuote(quote_id="Q-2", opportunity_id="OPP-1", domain="acme.com")])
+    wire_quote_stage(o)
+    o._quote_builder = SimpleNamespace(build=lambda **kw: _async(next(quotes)))
+    await o._stage_quote(s)
+    (cp,) = s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+    assert s.case.quote_id == "Q-1"
+
+    apply_checkpoint_decision(s, cp.id, {"action": "send_back", "note": "Wrong discount"}, "a@x.com")
+    s.case.metadata["approved_skus"] = [{"sku_id": "GWS-BS", "quantity": 5}]      # exactly the same pricing
+    await o._stage_quote(s)
+
+    assert s.case.quote_id == "Q-2"
+    assert [c.payload["vector_id"] for c in s.open_checkpoints(CheckpointType.TASK)] == ["Q-1"]
+
+
+async def _async(value):
+    return value
+
+
 async def test_analysts_skyvine_pricing_reaches_the_quote_builder_and_filler(orch):
     from gws_ssm.models.quote import RenewalQuote
     from gws_ssm.review import apply_checkpoint_decision

@@ -473,7 +473,10 @@ def _decide_quote_review(state: RenewalState, cp: Checkpoint, decision: dict[str
         if not note:
             raise ValueError("Say what needs to change")
         state.case.metadata.pop("approved_skus", None)
+        flag_orphan(state, "quote", (state.quote.quote_id if state.quote else None) or state.case.quote_id,
+                    "sent back for new pricing")
         state.quote = None
+        state.case.quote_id = None       # the replacement quote gets a new ID; nothing may use the old one
         return {"action": "send_back", "note": note}
 
     raise ValueError("action must be 'approve' or 'send_back'")
@@ -762,6 +765,26 @@ def _party(raw: Any, label: str, required: tuple[str, ...]) -> dict[str, str]:
     return out
 
 
+def flag_orphan(state: RenewalState, kind: str, vector_id: str | None, why: str) -> None:
+    """Ask the analyst to withdraw a quote or agreement in Vector that this case has just replaced.
+
+    Vector's connector has no way to cancel one, so it is tracked as a task (shown under "Pending
+    tasks") rather than left behind unnoticed. Shadow mode created nothing, so there is nothing to withdraw.
+    """
+    if state.shadow_mode or not vector_id:
+        return
+    state.add_checkpoint(
+        CheckpointType.TASK,
+        f"Withdraw the superseded {kind} {vector_id} in Vector ({why}).",
+        key=f"orphan:{kind}:{vector_id}",
+        payload={"kind": kind, "vector_id": vector_id, "opportunity_id": state.case.opportunity_id, "why": why},
+    )
+
+
+def open_orphans(state: RenewalState) -> list[Checkpoint]:
+    return [c for c in state.open_checkpoints(CheckpointType.TASK) if c.key.startswith("orphan:")]
+
+
 def _decide_agreement(state: RenewalState, cp: Checkpoint, decision: dict[str, Any]) -> dict[str, Any]:
     """Answer an agreement checkpoint; what is asked depends on its ``key``.
 
@@ -808,6 +831,7 @@ def _decide_agreement(state: RenewalState, cp: Checkpoint, decision: dict[str, A
             }
             for k in ("bill_to", "ship_to", "signer_id"):
                 meta.pop(k, None)
+            flag_orphan(state, "agreement", state.agreement_draft_id, "re-drafted")
             state.agreement_draft_id = None
             state.stage = RenewalStage.AGREEMENT
             return {"action": "redraft", "note": note}
@@ -852,6 +876,11 @@ def _decide_close_out(state: RenewalState, cp: Checkpoint, decision: dict[str, A
     API to close a Vector case, so the analyst closes it there and ticks the box. The case then
     becomes DONE / CLOSED.
     """
+    if orphans := open_orphans(state):
+        raise ValueError(
+            "Withdraw the superseded quote/agreement in Vector first, then mark it done under Pending tasks: "
+            + "; ".join(f"{c.payload.get('kind')} {c.payload.get('vector_id')}" for c in orphans)
+        )
     method = _text(decision.get("post_method"))
     if method not in POST_METHODS:
         raise ValueError(f"Say how the close-out update was handled: {', '.join(POST_METHODS)}")
