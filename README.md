@@ -340,9 +340,17 @@ and an orchestrator run can no longer overwrite each other:
 - `RenewalOrchestrator.run` reloads and starts again (up to 3 attempts) instead of recording an error.
 - The scanner skips a case someone else opened first.
 
-Not covered: Vector/Chat calls made before a refused save (quote submit, close-out post) are not rolled
-back, so retrying that click can repeat them. The conflict window is small but not zero. The conflict
-logic is tested against a fake store; the Firestore transaction itself has not run against real Firestore.
+**No repeated side effects.** Calls to Vector and Chat (quote submit, close-out post, opportunity,
+quote and agreement creation, Skyvine fill, Chat milestones) go through `effects.once`. When one
+succeeds its result is written at once to the case's `effects` ledger (a field-path update that
+ignores the version, and that every save merges back in), so a retry after a refused save reuses it.
+Keys carry what makes a call different (checkpoint id, SKU digest, number of agreement reviews), so a
+genuinely new request after a send-back is still made. If a call succeeds but the ledger write fails,
+the endpoint says so (502) rather than claiming nothing happened.
+
+Still open: a crash between a call succeeding and the ledger write repeats it, and Chat milestone
+messages are once per milestone per case. The logic is tested against a fake store; the Firestore
+transaction and field-path update have not run against real Firestore.
 
 ## Known limitations
 

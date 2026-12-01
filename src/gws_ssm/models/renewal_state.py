@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -31,6 +32,16 @@ def check_version(case_id: str, stored: int | None, expected: int) -> None:
         raise CaseConflictError(
             f"Case {case_id} was changed by someone else (saved version {stored}, you loaded {expected})"
         )
+
+
+def effect_key(*parts: Any) -> str:
+    """Name of one external side effect in a case's ledger (safe as a Firestore field name)."""
+    return "e_" + re.sub(r"\W", "_", ":".join(str(p) for p in parts))
+
+
+def merge_effects(mine: dict[str, Any] | None, stored: dict[str, Any] | None) -> dict[str, Any]:
+    """The ledger only grows: a save from a copy that missed an entry must not drop it."""
+    return {**(mine or {}), **(stored or {})}
 
 
 class RenewalStage(StrEnum):
@@ -72,6 +83,9 @@ class RenewalState(BaseModel):
     provisioning_ok: bool | None = None
     audit_trail: list[AuditEntry] = Field(default_factory=list)
     shadow_mode: bool = True
+    # External calls already made (name -> result), so a retry never repeats them. Append-only and
+    # written straight to the database the moment a call succeeds, outside the version check.
+    effects: dict[str, Any] = Field(default_factory=dict)
     version: int = 0  # bumped by every save; a save from a stale copy is refused (see check_version)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)

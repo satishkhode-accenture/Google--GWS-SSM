@@ -13,7 +13,7 @@ from typing import Any
 from google.cloud import firestore
 
 from gws_ssm.config import get_settings
-from gws_ssm.models.renewal_state import RenewalState, check_version
+from gws_ssm.models.renewal_state import RenewalState, check_version, merge_effects
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +54,23 @@ class StateStore:
             snap = await ref.get(transaction=transaction)
             stored = int((snap.to_dict() or {}).get("version") or 0) if snap.exists else None
             check_version(state.case_id, stored, expected)
+            # Effects recorded by someone else since we loaded must survive this save.
+            data["effects"] = merge_effects(data.get("effects"), (snap.to_dict() or {}).get("effects"))
             transaction.set(ref, data)
 
         await commit(self._db.transaction())
         state.version = expected + 1
+        state.effects = data["effects"]
         logger.debug("Saved state for case %s (stage=%s, v%d)", state.case_id, state.stage, state.version)
+
+    async def record_effect(self, state: RenewalState, key: str, value: Any) -> None:
+        """Note that an external call succeeded, immediately and whatever else is happening to the case.
+
+        A field-path update that does not touch ``version``: it can't conflict with another writer,
+        and ``save`` merges it back in, so even a refused or stale save leaves the entry in place.
+        """
+        await self._ref(state.case_id).update({f"effects.{key}": value})
+        state.effects[key] = value
 
     async def update_field(self, case_id: str, **fields: Any) -> None:
         fields["updated_at"] = datetime.utcnow().isoformat()

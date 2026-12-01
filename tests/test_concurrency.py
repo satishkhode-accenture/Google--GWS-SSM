@@ -19,7 +19,10 @@ from fastapi.testclient import TestClient
 import gws_ssm
 from gws_ssm.models.case import RenewalCase
 from gws_ssm.models.checkpoint import CheckpointType
-from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState, check_version
+from gws_ssm.models.quote import RenewalQuote
+from gws_ssm.models.renewal_state import (
+    CaseConflictError, RenewalStage, RenewalState, check_version, effect_key, merge_effects,
+)
 from gws_ssm.review import build_router
 
 SRC = Path(gws_ssm.__file__).parent
@@ -30,17 +33,26 @@ class VersionedStore:
 
     def __init__(self, *states: RenewalState) -> None:
         self.docs = {s.case_id: s.model_dump(mode="json") for s in states}
+        self.fail_record = False
 
     async def load(self, case_id):
         d = self.docs.get(case_id)
         return RenewalState.model_validate(d) if d else None
+
+    async def record_effect(self, state, key, value):
+        if self.fail_record:
+            raise RuntimeError("database unavailable")
+        self.docs[state.case_id].setdefault("effects", {})[key] = value     # no version change
+        state.effects[key] = value
 
     async def save(self, state):
         stored = self.docs.get(state.case_id)
         check_version(state.case_id, None if stored is None else stored.get("version", 0), state.version)
         data = state.model_dump(mode="json")
         data["version"] = state.version + 1
+        data["effects"] = merge_effects(data.get("effects"), (stored or {}).get("effects"))
         self.docs[state.case_id] = data
+        state.effects = data["effects"]
         state.version += 1
 
     async def list_with_pending(self):
@@ -190,3 +202,114 @@ def test_resolving_a_checkpoint_on_a_case_that_just_changed_is_a_409_and_changes
     saved = RenewalState.model_validate(store.docs["c1"])
     assert [a.action for a in saved.audit_trail] == ["tick"]                 # rival's save intact
     assert saved.open_checkpoints(CheckpointType.TASK)                        # analyst's not applied
+
+
+# ── side effects are not repeated ────────────────────────────────────────────
+
+def quote_state() -> RenewalState:
+    s = make_state(shadow_mode=False, quote=RenewalQuote(opportunity_id="OPP-1", domain="acme.com", quote_id="Q-1"))
+    s.case.quote_id = "Q-1"
+    s.add_checkpoint(CheckpointType.QUOTE_REVIEW, "Review", key="")
+    return s
+
+
+class Calls:
+    def __init__(self) -> None:
+        self.n = 0
+
+    async def __call__(self, *a):
+        self.n += 1
+
+
+def resolve(store, submit, cp_id, rival=None):
+    app = FastAPI()
+    app.include_router(build_router(store, submit_quote=submit))
+    return TestClient(app).post(f"/cases/c1/checkpoints/{cp_id}/resolve",
+                                json={"decision": {"action": "approve", "approval_reason": "Because."}, "analyst_email": "a@x.com"})
+
+
+def test_a_quote_whose_decision_save_was_refused_is_not_submitted_again_on_retry():
+    s = quote_state()
+    store = VersionedStore(s)
+    submit, cp_id = Calls(), s.checkpoints[0].id
+    real_load, loads = store.load, []
+
+    async def first_load_is_overtaken(case_id):
+        copy = await real_load(case_id)
+        loads.append(1)
+        if len(loads) == 1:            # someone saves after the first request loaded its copy
+            rival = await real_load(case_id)
+            rival.add_audit("orchestrator", "tick")
+            await store.save(rival)
+        return copy
+
+    store.load = first_load_is_overtaken
+    first = resolve(store, submit, cp_id)
+    assert first.status_code == 409 and submit.n == 1          # sent, then the decision could not be saved
+
+    second = resolve(store, submit, cp_id)                     # the analyst tries again
+    assert second.status_code == 200
+    assert submit.n == 1                                       # not sent twice
+    saved = RenewalState.model_validate(store.docs["c1"])
+    assert not saved.open_checkpoints(CheckpointType.QUOTE_REVIEW)
+    assert [a.action for a in saved.audit_trail].count("quote_submitted") == 1
+
+
+def test_a_failed_submit_leaves_no_entry_so_it_can_be_retried():
+    s = quote_state()
+    store = VersionedStore(s)
+
+    async def boom(*a):
+        raise RuntimeError("vector down")
+
+    assert resolve(store, boom, s.checkpoints[0].id).status_code == 502
+    ok = Calls()
+    assert resolve(store, ok, s.checkpoints[0].id).status_code == 200 and ok.n == 1
+
+
+def test_a_sent_quote_that_could_not_be_recorded_says_so_instead_of_pretending_nothing_happened():
+    s = quote_state()
+    store = VersionedStore(s)
+    store.fail_record = True
+    submit = Calls()
+
+    r = resolve(store, submit, s.checkpoints[0].id)
+
+    assert r.status_code == 502 and submit.n == 1
+    assert "could not be recorded" in r.json()["detail"] and "Nothing was changed" not in r.json()["detail"]
+
+
+async def test_a_stale_save_cannot_erase_an_entry_recorded_meanwhile():
+    store = VersionedStore(make_state())
+    stale, other = await store.load("c1"), await store.load("c1")
+    await store.record_effect(other, effect_key("create_opportunity"), "OPP-1")
+
+    stale.add_audit("orchestrator", "tick")
+    await store.save(stale)            # no version change from record_effect, so this is allowed
+
+    assert (await store.load("c1")).effects == {effect_key("create_opportunity"): "OPP-1"}
+    assert stale.effects == {effect_key("create_opportunity"): "OPP-1"}
+
+
+async def test_the_orchestrator_does_not_create_a_second_opportunity_when_its_save_is_refused(orchestrator_module):
+    s = make_state(stage=RenewalStage.OPPORTUNITY)
+    s.case.metadata["entity_resolution"] = {"legal_entity_id": "LE1", "contact_id": "C1"}
+    store = VersionedStore(s)
+    o = orchestrator(orchestrator_module, store)
+    created = []
+
+    class Automator:
+        async def create_opportunity(self, state, entity):
+            created.append(1)
+            if len(created) == 1:      # an analyst save lands while the first attempt is mid-run
+                other = await store.load("c1")
+                other.add_audit("analyst", "edit")
+                await store.save(other)
+            return "OPP-1"
+
+    o._stage_automator = Automator()
+    await o.run("c1")
+
+    saved = await store.load("c1")
+    assert created == [1]                                   # one opportunity in Vector, not two
+    assert saved.case.opportunity_id == "OPP-1" and saved.stage == RenewalStage.QUOTE

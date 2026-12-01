@@ -150,6 +150,9 @@ class FakeStore:
         s = self.states.get(case_id)
         return s.model_copy(deep=True) if s else None
 
+    async def record_effect(self, state, key, value):
+        state.effects[key] = value
+
     async def save(self, state):
         self.states[state.case_id] = state
         self.saved.append(state.case_id)

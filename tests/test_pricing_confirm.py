@@ -202,6 +202,9 @@ class FakeStore:
     async def load(self, case_id):
         return self.state.model_copy(deep=True)
 
+    async def record_effect(self, state, key, value):
+        state.effects[key] = value
+
     async def save(self, state):
         self.state, self.saved = state, self.saved + 1
 

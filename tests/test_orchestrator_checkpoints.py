@@ -45,6 +45,9 @@ class FakeStore:
     def __init__(self) -> None:
         self.saves = 0
 
+    async def record_effect(self, state, key, value):
+        state.effects[key] = value
+
     async def save(self, state) -> None:
         self.saves += 1
 
@@ -255,7 +258,7 @@ async def test_quote_stage_hands_the_analyst_everything_the_screen_needs(orch):
 
     await o._stage_quote(s)
 
-    assert s.quote is quote
+    assert s.quote == quote
     assert s.case.quote_id == "Q-9"  # later stages (approval, agreement, close) look it up here
     (cp,) = s.open_checkpoints(CheckpointType.QUOTE_REVIEW)
     assert "1 validation issue" in cp.title

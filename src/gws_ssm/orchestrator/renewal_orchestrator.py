@@ -18,6 +18,8 @@ Human checkpoints (analyst must act before the orchestrator continues):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from typing import Any
 
@@ -27,11 +29,13 @@ from gws_ssm.agents.entity_resolver import EntityResolverAgent
 from gws_ssm.agents.reconciliation import ReconciliationAgent
 from gws_ssm.agents.sales_comms import SalesCommsDrafterAgent
 from gws_ssm.connectors.workspace import WorkspaceConnector
+from gws_ssm.effects import once
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.infra.firestore import StateStore
 from gws_ssm.models.case import Channel
 from gws_ssm.models.checkpoint import CheckpointType
-from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState
+from gws_ssm.models.quote import RenewalQuote
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState, effect_key
 from gws_ssm.services.agreement_drafter import AgreementDrafter
 from gws_ssm.services.approval_tracker import ApprovalTracker
 from gws_ssm.services.booking_monitor import BookingMonitor
@@ -44,6 +48,11 @@ from gws_ssm.services.stage_automator import StageAutomator
 logger = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 3
+
+
+def _digest(value: Any) -> str:
+    """Short fingerprint of some inputs, so a call made for different inputs is a different effect."""
+    return hashlib.sha1(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 class RenewalOrchestrator:
@@ -226,7 +235,10 @@ class RenewalOrchestrator:
             # Persist the resolution: the quote builder reads it from case metadata.
             state.case.metadata["entity_resolution"] = entity
 
-        opp_id = await self._stage_automator.create_opportunity(state, entity)
+        opp_id, _ = await once(
+            self._store, state, effect_key("create_opportunity"),
+            lambda: self._stage_automator.create_opportunity(state, entity),
+        )
         state.case.opportunity_id = opp_id
         state.stage = RenewalStage.QUOTE
         state.add_audit("orchestrator", "opportunity_created", source_ref=opp_id)
@@ -249,24 +261,29 @@ class RenewalOrchestrator:
         list_prices: dict[str, float] = state.case.metadata.get("list_prices", {})
 
         # Fill Skyvine request
-        skyvine_result = await self._skyvine_filler.fill(
-            state=state,
-            approved_skus=approved_skus,
-            list_prices=list_prices,
+        skyvine_result, _ = await once(
+            self._store, state, effect_key("skyvine_fill", _digest([approved_skus, list_prices])),
+            lambda: self._skyvine_filler.fill(state=state, approved_skus=approved_skus, list_prices=list_prices),
         )
         state.skyvine_request_text = skyvine_result.get("text") or str(skyvine_result.get("payload"))
         if skyvine_result.get("request_id"):
             state.case.skyvine_request_id = skyvine_result["request_id"]
 
         # Draft approval texts
-        quote_placeholder = await self._quote_builder.build(
-            case_id=state.case_id,
-            opportunity_id=state.case.opportunity_id or "",
-            domain=state.case.domain,
-            baseline=state.prior_contract,
-            entity_resolution=state.case.metadata.get("entity_resolution", {}),
-            approved_skus=approved_skus,
-            shadow_mode=state.shadow_mode,
+        quote_placeholder, _ = await once(
+            self._store, state,
+            effect_key("build_quote", state.case.opportunity_id, _digest(approved_skus)),
+            lambda: self._quote_builder.build(
+                case_id=state.case_id,
+                opportunity_id=state.case.opportunity_id or "",
+                domain=state.case.domain,
+                baseline=state.prior_contract,
+                entity_resolution=state.case.metadata.get("entity_resolution", {}),
+                approved_skus=approved_skus,
+                shadow_mode=state.shadow_mode,
+            ),
+            encode=lambda q: q.model_dump(mode="json"),
+            decode=RenewalQuote.model_validate,
         )
         state.quote = quote_placeholder
         if quote_placeholder.quote_id:
@@ -354,16 +371,21 @@ class RenewalOrchestrator:
             await self._store.save(state)
             return
 
-        result = await self._agreement_drafter.draft(
-            case_id=state.case_id,
-            quote_id=state.case.quote_id or "",
-            domain=state.case.domain,
-            channel=state.case.channel,
-            bill_to=bill_to,
-            ship_to=ship_to,
-            signer_id=signer_id,
-            term_months=state.quote.term_months,
-            shadow_mode=state.shadow_mode,
+        # A new draft after the analyst sent one back is a new effect: count the reviews already done.
+        reviews_done = sum(1 for c in state.checkpoints if c.type == CheckpointType.AGREEMENT_REVIEW and not c.is_open)
+        result, _ = await once(
+            self._store, state, effect_key("draft_agreement", state.case.quote_id, reviews_done),
+            lambda: self._agreement_drafter.draft(
+                case_id=state.case_id,
+                quote_id=state.case.quote_id or "",
+                domain=state.case.domain,
+                channel=state.case.channel,
+                bill_to=bill_to,
+                ship_to=ship_to,
+                signer_id=signer_id,
+                term_months=state.quote.term_months,
+                shadow_mode=state.shadow_mode,
+            ),
         )
 
         if result.get("status") == "drafted":
@@ -440,6 +462,9 @@ class RenewalOrchestrator:
             context={"domain": state.case.domain},
         )
         if not state.shadow_mode:
-            await self._workspace.send_chat_message(state.case.chat_space_id, draft)
+            await once(
+                self._store, state, effect_key("chat", milestone),
+                lambda: self._workspace.send_chat_message(state.case.chat_space_id, draft),
+            )
         else:
             logger.info("[SHADOW] Chat milestone '%s': %s", milestone, draft[:120])

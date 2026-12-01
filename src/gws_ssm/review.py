@@ -24,9 +24,10 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from gws_ssm.effects import EffectNotRecorded, once
 from gws_ssm.models.case import CaseStatus, Channel
 from gws_ssm.models.checkpoint import Checkpoint, CheckpointType
-from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalStage, RenewalState, effect_key
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ ENTITY_REQUIRED = ("legal_entity_id", "contact_id")
 class _Store(Protocol):
     async def load(self, case_id: str) -> RenewalState | None: ...
     async def save(self, state: RenewalState) -> None: ...
+    async def record_effect(self, state: RenewalState, key: str, value: Any) -> None: ...
     async def list_with_pending(self) -> list[RenewalState]: ...
 
 
@@ -1003,8 +1005,18 @@ def build_router(
         if decision.get("will_submit"):
             if submit_quote is None:
                 raise HTTPException(status_code=503, detail="Submitting quotes to Vector is not configured")
+            quote_id, reason = state.case.quote_id or "", state.approval_reason_text or ""
             try:
-                await submit_quote(state.case.quote_id or "", state.approval_reason_text or "")
+                # Once per checkpoint: if saving the decision is refused below and the analyst tries
+                # again, the quote is not submitted a second time.
+                await once(store, state, effect_key("submit_quote", cp.id), lambda: submit_quote(quote_id, reason))
+            except EffectNotRecorded as e:
+                logger.exception("Quote for case %s was submitted but not recorded", case_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="The quote was submitted to Vector but this could not be recorded. "
+                    "Check Vector before trying again.",
+                ) from e
             except Exception as e:  # nothing has been saved yet, so the case is unchanged
                 logger.exception("Vector quote submission failed for case %s", case_id)
                 raise HTTPException(
@@ -1019,8 +1031,16 @@ def build_router(
         if decision.get("will_post"):
             if post_update is None:
                 raise HTTPException(status_code=503, detail="Posting to Google Chat is not configured")
+            space, message = state.case.chat_space_id or "", decision.get("message", "")
             try:
-                await post_update(state.case.chat_space_id or "", decision.get("message", ""))
+                await once(store, state, effect_key("post_update", cp.id), lambda: post_update(space, message))
+            except EffectNotRecorded as e:
+                logger.exception("Close-out update for case %s was posted but not recorded", case_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="The update was posted to Google Chat but this could not be recorded. "
+                    "Check the space before trying again.",
+                ) from e
             except Exception as e:  # nothing has been saved yet, so the case is unchanged
                 logger.exception("Posting the close-out update failed for case %s", case_id)
                 raise HTTPException(
