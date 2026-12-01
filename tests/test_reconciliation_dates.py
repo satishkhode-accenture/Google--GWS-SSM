@@ -7,6 +7,7 @@ baseline, so the contract term (used for pricing years and the quote) was always
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import sys
 import types
@@ -28,23 +29,21 @@ def reconciliation(monkeypatch):
         pkg = types.ModuleType(f"gws_ssm.{name}")
         pkg.__path__ = [str(SRC / name)]  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, f"gws_ssm.{name}", pkg)
-    for name in ("google.adk", "google.adk.agents", "google.adk.runners"):
+    for name in ("google.adk", "google.adk.agents"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     sys.modules["google.adk.agents"].LlmAgent = lambda **kw: SimpleNamespace(**kw)
-    sys.modules["google.adk.runners"].InMemoryRunner = object  # replaced per test in run()
     monkeypatch.setitem(sys.modules, "gws_ssm.infra.bigquery", MagicMock())
     monkeypatch.delitem(sys.modules, "gws_ssm.agents.reconciliation", raising=False)
 
     module = importlib.import_module("gws_ssm.agents.reconciliation")
 
-    def run(raw: dict):
-        class Runner:
-            def __init__(self, agent) -> None: ...
+    def run(raw):
+        reply = raw if isinstance(raw, str) else json.dumps(raw)
 
-            async def run_async(self, prompt):
-                return SimpleNamespace(final_response=raw)
+        async def run_agent(agent, prompt):
+            return reply
 
-        module.InMemoryRunner = Runner
+        module.run_agent = run_agent
         agent = module.ReconciliationAgent.__new__(module.ReconciliationAgent)
         agent._agent = object()
 
@@ -89,3 +88,19 @@ async def test_other_fields_and_conflicts_are_unchanged(reconciliation):
     assert b.channel.value == "reseller"
     assert b.source_conflicts == ["plan: Admin says A, Oreo says B"]
     assert b.sources == ["google_admin", "oreo", "cloud_orders_reporting"]
+
+
+async def test_fenced_json_is_accepted(reconciliation):
+    fenced = "```json\n" + json.dumps({"domain": "a.com", "plan": "Business Plus"}) + "\n```"
+    b = await reconciliation(fenced)
+    assert b.plan == "Business Plus"
+
+
+@pytest.mark.parametrize("reply", ["", "I could not reconcile these.", "[1, 2, 3]"])
+async def test_an_unreadable_answer_raises_instead_of_building_an_empty_baseline(reconciliation, reply):
+    # The orchestrator turns the exception into a visible ERROR state. Previously `{}` produced a
+    # baseline with no domain and no data that later stages quietly built on.
+    from gws_ssm.llm import LlmOutputError
+
+    with pytest.raises(LlmOutputError):
+        await reconciliation(reply)

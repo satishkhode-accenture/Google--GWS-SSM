@@ -173,6 +173,41 @@ Code: [`review.py`](src/gws_ssm/review.py). Notes:
 - The queue endpoint reads all non-terminal cases and filters in memory; fine for hundreds of
   cases, revisit if volume grows.
 
+## Calling Gemini
+
+Every agent and service that asks Gemini something does it through
+[`llm.py`](src/gws_ssm/llm.py):
+
+- `run_agent(agent, prompt)` runs an ADK `LlmAgent` in a fresh session and returns the final answer
+  text. ADK's `Runner.run_async` is a keyword-only async generator that needs a session and a
+  `Content` message; calling it as `await runner.run_async(prompt)` (as the code originally did)
+  raises a `TypeError`, so it must not be called directly.
+- `parse_json_object(text)` reads the JSON object an agent was asked for, tolerating a ` ```json `
+  fence or a sentence around it, and raises `LlmOutputError` otherwise. The error never repeats the
+  model's text, which may contain customer data.
+- It points the Gemini client at Vertex AI from the service's own settings (`GCP_PROJECT_ID`,
+  `VERTEX_AI_LOCATION`) with `setdefault`, so a deployment can override the environment variables.
+
+What happens when an answer can't be read: the **entity resolver** falls back to asking the analyst
+(it never auto-picks), the **reconciliation agent** raises (the case goes to ERROR and is visible)
+rather than building an empty baseline, and **document intake** fails the upload with a 502 that
+saves nothing, so it can be retried.
+
+**Do not put `{name}` placeholders in an agent's instruction.** ADK fills `{name}` from session
+state and raises `KeyError` if it is missing; text such as a JSON example with spaces or quotes is
+fine. `tests/test_llm.py` checks every instruction in the code base against this, and runs each
+through the real ADK when it is installed.
+
+`google-adk` is pinned to `>=2.15.1,<3`, the version this API was verified against.
+
+## Google Workspace
+
+[`connectors/workspace.py`](src/gws_ssm/connectors/workspace.py) authenticates with the service
+account key in Secret Manager (`gws-ssm-workspace-sa`) and fetches a fresh token when the last one
+has expired. Chat messages are posted as the app. Gmail and Drive act for a user, which needs
+domain-wide delegation: set `WORKSPACE_DELEGATED_USER`; without it those calls refuse to run.
+Nothing in the current flow sends email or uploads to Drive; only Chat posting is used.
+
 ## What the RAG pipeline does
 
 Renewal documents (pricing sheets, order forms) are scanned PDFs that are often longer than
@@ -282,6 +317,10 @@ The tests need no GCP access: Vertex AI and BigQuery are faked. They live in
 [`tests/rag/`](tests/rag/) (chunker, embedder, store, pipeline) and
 [`tests/agents/`](tests/agents/test_document_intake_fallback.py) (fallback behaviour). If the
 Vertex AI / BigQuery SDKs are not installed, `tests/conftest.py` registers lightweight stand-ins.
+
+With `google-adk` installed, [`tests/test_llm.py`](tests/test_llm.py) also runs agents through the
+**real** ADK with only the model faked (13 extra tests, skipped otherwise). Run the suite both with
+and without it before relying on a change to how agents are called.
 
 ## Known limitations
 

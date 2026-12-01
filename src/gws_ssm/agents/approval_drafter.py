@@ -15,10 +15,10 @@ import logging
 from typing import Any
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.bigquery import AuditLogger
+from gws_ssm.llm import run_agent
 from gws_ssm.models.quote import DealCategory, RenewalQuote
 
 logger = logging.getLogger(__name__)
@@ -75,14 +75,12 @@ class ApprovalDrafterAgent:
         quote: RenewalQuote,
     ) -> tuple[str, list[str]]:
         """Returns (drafted_text, missing_fields)."""
-        runner = InMemoryRunner(agent=self._agent)
         prompt = (
             f"Task: SKYVINE REQUEST TEXT\n\n"
             f"Case summary: {case_summary}\n\n"
             f"Quote: {quote.model_dump()}"
         )
-        result = await runner.run_async(prompt)
-        text = result.final_response or ""
+        text = await run_agent(self._agent, prompt)
 
         missing = [line for line in text.splitlines() if "[MISSING]" in line]
         await self._audit.log(
@@ -99,14 +97,12 @@ class ApprovalDrafterAgent:
         case_summary: dict[str, Any],
         quote: RenewalQuote,
     ) -> str:
-        runner = InMemoryRunner(agent=self._agent)
         prompt = (
             f"Task: DEAL ROOM APPROVAL REASON\n\n"
             f"Case summary: {case_summary}\n\n"
             f"Quote: {quote.model_dump()}"
         )
-        result = await runner.run_async(prompt)
-        text = result.final_response or ""
+        text = await run_agent(self._agent, prompt)
         await self._audit.log(
             case_id=case_id,
             actor="approval_drafter",
@@ -122,7 +118,6 @@ class ApprovalDrafterAgent:
         quote: RenewalQuote,
     ) -> dict[str, str]:
         """Returns dict with keys: justification, dss_chat_message, cpq_bug_description."""
-        runner = InMemoryRunner(agent=self._agent)
         task_map = {
             "fast_track_margin": "FAST-TRACK EXCEPTION TEXT (partner margin)",
             "cpq_entitlement": "CPQ BUG DESCRIPTION",
@@ -134,8 +129,7 @@ class ApprovalDrafterAgent:
             f"Case summary: {case_summary}\n\n"
             f"Quote: {quote.model_dump()}"
         )
-        result = await runner.run_async(prompt)
-        text = result.final_response or ""
+        text = await run_agent(self._agent, prompt)
         await self._audit.log(
             case_id=case_id,
             actor="approval_drafter",

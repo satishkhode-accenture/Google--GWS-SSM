@@ -1,14 +1,25 @@
 """Google Workspace connector.
 
-Wraps Google Chat, Gmail and Drive APIs used for case communications,
-document uploads and list-price / DPO-grid lookups.
+Wraps Google Chat, Gmail, Drive and Sheets APIs used for case communications, document uploads and
+list-price / DPO-grid lookups.
+
+Authentication is a service account whose JSON key is kept in Secret Manager. Chat posts as the app
+itself. Gmail and Drive act for a user, which needs domain-wide delegation: set
+``WORKSPACE_DELEGATED_USER`` to the user to act as. Tokens last about an hour, so one is fetched per
+request and refreshed when it has expired.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import logging
+import uuid
+from collections.abc import Callable
+from email.message import EmailMessage
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -22,86 +33,134 @@ _settings = get_settings()
 _CHAT_BASE = "https://chat.googleapis.com/v1"
 _GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1"
 _DRIVE_BASE = "https://www.googleapis.com/drive/v3"
+_DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+_SHEETS_BASE = "https://sheets.googleapis.com/v4"
+
+_SCOPES = [
+    "https://www.googleapis.com/auth/chat.bot",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+]
+
+
+def _service_account_credentials(sa_json: str) -> Any:
+    from google.oauth2 import service_account
+
+    return service_account.Credentials.from_service_account_info(json.loads(sa_json), scopes=_SCOPES)
+
+
+def _refresh(credentials: Any) -> None:
+    from google.auth.transport.requests import Request
+
+    credentials.refresh(Request())
 
 
 class WorkspaceConnector:
-    """Thin async wrapper; authentication uses a service account JSON from Secret Manager."""
+    """Thin async wrapper over the Workspace REST APIs.
 
-    def __init__(self) -> None:
-        self._headers: dict[str, str] | None = None
+    ``credentials_factory`` (secret JSON -> google-auth credentials) and ``transport`` (an httpx
+    transport) exist so tests can run without Google.
+    """
+
+    def __init__(
+        self,
+        credentials_factory: Callable[[str], Any] = _service_account_credentials,
+        transport: httpx.AsyncBaseTransport | None = None,
+        refresh: Callable[[Any], None] = _refresh,
+    ) -> None:
+        self._factory = credentials_factory
+        self._transport = transport
+        self._refresh = refresh
+        self._app_credentials: Any = None
+        self._user_credentials: Any = None
         self._client: httpx.AsyncClient | None = None
+        self._lock = asyncio.Lock()
 
-    async def _ensure_auth(self) -> dict[str, str]:
-        if self._headers is None:
-            # In production: exchange SA JSON for an access token via google-auth.
-            sa_json = await get_secret(_settings.secret_workspace_sa)
-            # Placeholder — real code would call google.oauth2.service_account
-            self._headers = {"Authorization": f"Bearer {sa_json[:20]}...", "Content-Type": "application/json"}
-        return self._headers
+    # ── auth ─────────────────────────────────────────────────────────────────
 
-    async def _http(self) -> httpx.AsyncClient:
+    async def _token(self, *, as_user: bool = False) -> str:
+        """A valid access token, refreshing it if it is missing or has expired."""
+        async with self._lock:
+            if self._app_credentials is None:
+                self._app_credentials = self._factory(await get_secret(_settings.secret_workspace_sa))
+            if as_user:
+                subject = _settings.workspace_delegated_user
+                if not subject:
+                    raise RuntimeError(
+                        "Gmail and Drive act for a user: set WORKSPACE_DELEGATED_USER (domain-wide delegation)"
+                    )
+                if self._user_credentials is None:
+                    self._user_credentials = self._app_credentials.with_subject(subject)
+            creds = self._user_credentials if as_user else self._app_credentials
+            if not creds.valid:
+                await asyncio.to_thread(self._refresh, creds)   # blocking network call
+            return creds.token
+
+    async def _call(self, method: str, url: str, *, as_user: bool = False, **kwargs: Any) -> httpx.Response:
         if self._client is None:
-            headers = await self._ensure_auth()
-            self._client = httpx.AsyncClient(headers=headers, timeout=30.0)
-        return self._client
+            self._client = httpx.AsyncClient(timeout=30.0, transport=self._transport)
+        headers = {**kwargs.pop("headers", {}), "Authorization": f"Bearer {await self._token(as_user=as_user)}"}
+        resp = await self._client.request(method, url, headers=headers, **kwargs)
+        resp.raise_for_status()
+        return resp
 
-    # ── Chat ──────────────────────────────────────────────────────────────────
+    # ── Chat ─────────────────────────────────────────────────────────────────
 
     async def send_chat_message(self, space_id: str, text: str) -> dict[str, Any]:
-        client = await self._http()
-        resp = await client.post(
-            f"{_CHAT_BASE}/spaces/{space_id}/messages",
-            json={"text": text},
-        )
-        resp.raise_for_status()
+        resp = await self._call("POST", f"{_CHAT_BASE}/{_space(space_id)}/messages", json={"text": text})
         return resp.json()
 
     async def join_space(self, space_id: str) -> None:
-        client = await self._http()
-        resp = await client.post(f"{_CHAT_BASE}/spaces/{space_id}/members", json={})
-        if resp.status_code not in (200, 409):
-            resp.raise_for_status()
+        try:
+            await self._call("POST", f"{_CHAT_BASE}/{_space(space_id)}/members", json={})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 409:      # already a member
+                raise
 
-    # ── Gmail ─────────────────────────────────────────────────────────────────
+    # ── Gmail ────────────────────────────────────────────────────────────────
 
     async def send_email(self, to: str, subject: str, body: str) -> None:
-        raw = (
-            f"To: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain\r\n\r\n{body}"
-        )
-        encoded = base64.urlsafe_b64encode(raw.encode()).decode()
-        client = await self._http()
-        resp = await client.post(
-            f"{_GMAIL_BASE}/users/me/messages/send",
-            json={"raw": encoded},
-        )
-        resp.raise_for_status()
+        message = EmailMessage()                      # encodes non-ASCII text and rejects header injection
+        message["To"] = to
+        message["Subject"] = subject
+        message.set_content(body)
+        raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+        await self._call("POST", f"{_GMAIL_BASE}/users/me/messages/send", as_user=True, json={"raw": raw})
 
-    # ── Drive ─────────────────────────────────────────────────────────────────
+    # ── Drive ────────────────────────────────────────────────────────────────
 
     async def upload_file(self, name: str, content: bytes, mime_type: str, parent_folder_id: str) -> str:
-        """Upload a file to Drive; returns the file ID."""
-        client = await self._http()
-        resp = await client.post(
-            "https://www.googleapis.com/upload/drive/v3/files",
-            params={"uploadType": "multipart"},
-            content=content,
-            headers={
-                "Content-Type": f"{mime_type}",
-                "X-Upload-Content-Type": mime_type,
-                "X-Parent-Folder": parent_folder_id,
-            },
+        """Upload a file into a Drive folder; returns the file ID."""
+        boundary = f"gws-ssm-{uuid.uuid4().hex}"
+        metadata = json.dumps({"name": name, "parents": [parent_folder_id]})
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
+            f"--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n"
+        ).encode() + content + f"\r\n--{boundary}--".encode()
+        resp = await self._call(
+            "POST",
+            _DRIVE_UPLOAD,
+            as_user=True,
+            params={"uploadType": "multipart", "supportsAllDrives": "true"},
+            content=body,
+            headers={"Content-Type": f"multipart/related; boundary={boundary}"},
         )
-        resp.raise_for_status()
         return resp.json()["id"]
 
+    # ── Sheets ───────────────────────────────────────────────────────────────
+
     async def get_sheet_values(self, spreadsheet_id: str, range_: str) -> list[list[Any]]:
-        client = await self._http()
-        resp = await client.get(
-            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_}"
+        resp = await self._call(
+            "GET", f"{_SHEETS_BASE}/spreadsheets/{quote(spreadsheet_id, safe='')}/values/{quote(range_, safe='')}"
         )
-        resp.raise_for_status()
         return resp.json().get("values", [])
 
     async def close(self) -> None:
         if self._client:
             await self._client.aclose()
+
+
+def _space(space_id: str) -> str:
+    """Chat resource name; accepts a bare ID or the full ``spaces/AAA`` form."""
+    return space_id if space_id.startswith("spaces/") else f"spaces/{space_id}"

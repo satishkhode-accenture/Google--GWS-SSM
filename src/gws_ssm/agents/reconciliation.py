@@ -12,10 +12,10 @@ from datetime import datetime
 from typing import Any
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.bigquery import AuditLogger
+from gws_ssm.llm import parse_json_object, run_agent
 from gws_ssm.models.case import Channel, PriorContractData
 
 logger = logging.getLogger(__name__)
@@ -73,14 +73,14 @@ class ReconciliationAgent:
         oreo_data: dict[str, Any],
         orders_data: dict[str, Any],
     ) -> PriorContractData:
-        runner = InMemoryRunner(agent=self._agent)
         prompt = (
             f"Google Admin data:\n{admin_data}\n\n"
             f"Oreo data:\n{oreo_data}\n\n"
             f"Cloud Orders Reporting data:\n{orders_data}"
         )
-        result = await runner.run_async(prompt)
-        raw: dict[str, Any] = result.final_response or {}
+        # An unreadable answer raises (the orchestrator turns that into a visible ERROR state) rather
+        # than silently producing an empty baseline that later stages would build on.
+        raw = parse_json_object(await run_agent(self._agent, prompt), "The reconciliation agent")
 
         baseline = PriorContractData(
             domain=raw.get("domain", ""),

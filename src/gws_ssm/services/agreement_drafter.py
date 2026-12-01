@@ -13,12 +13,12 @@ import logging
 from typing import Any
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 
 from gws_ssm.config import get_settings
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.bigquery import AuditLogger
+from gws_ssm.llm import run_agent
 from gws_ssm.models.case import Channel
 
 logger = logging.getLogger(__name__)
@@ -85,9 +85,7 @@ class AgreementDrafter:
             agreement_id = "SHADOW-AGR-ID"
             logger.info("[SHADOW] Would create agreement for domain %s", domain)
 
-        runner = InMemoryRunner(agent=self._llm)
-        cover = await runner.run_async(f"Domain: {domain}, Term: {term_months} months")
-        cover_note = cover.final_response or ""
+        cover_note = await run_agent(self._llm, f"Domain: {domain}, Term: {term_months} months")
 
         await self._audit.log(
             case_id=case_id,

@@ -15,10 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.bigquery import AuditLogger
+from gws_ssm.llm import run_agent
 from gws_ssm.models.quote import DealCategory, RenewalQuote
 
 logger = logging.getLogger(__name__)
@@ -112,14 +112,13 @@ class QuoteValidator:
 
         # Gemini explains each issue
         if result.issues:
-            runner = InMemoryRunner(agent=self._explain_agent)
             issues_text = "\n".join(
                 f"- [{i['code']}] {i['message']}" for i in result.issues
             )
-            explanation_result = await runner.run_async(
-                f"Explain these quote validation issues:\n{issues_text}"
+            explanation = await run_agent(
+                self._explain_agent, f"Explain these quote validation issues:\n{issues_text}"
             )
-            result.explanations = {"combined": explanation_result.final_response or ""}
+            result.explanations = {"combined": explanation}
 
         await self._audit.log(
             case_id=case_id,

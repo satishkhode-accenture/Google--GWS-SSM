@@ -13,10 +13,10 @@ import logging
 from typing import Any
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.bigquery import AuditLogger
+from gws_ssm.llm import run_agent
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +66,8 @@ class SalesCommsDrafterAgent:
         milestone: str,
         context: dict[str, Any],
     ) -> str:
-        runner = InMemoryRunner(agent=self._agent)
         prompt = f"Milestone: {milestone}\n\nContext:\n{context}"
-        result = await runner.run_async(prompt)
-        text = result.final_response or ""
+        text = await run_agent(self._agent, prompt)
 
         await self._audit.log(
             case_id=case_id,
@@ -85,7 +83,5 @@ class SalesCommsDrafterAgent:
         question_type: str,
         context: dict[str, Any],
     ) -> str:
-        runner = InMemoryRunner(agent=self._agent)
         prompt = f"Draft a question for sales.\nQuestion type: {question_type}\nContext: {context}"
-        result = await runner.run_async(prompt)
-        return result.final_response or ""
+        return await run_agent(self._agent, prompt)

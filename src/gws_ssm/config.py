@@ -47,6 +47,7 @@ class Settings(BaseSettings):
 
     # Workspace
     workspace_domain: str = "google.com"
+    workspace_delegated_user: str = ""   # user Gmail/Drive act for (domain-wide delegation); Chat posts as the app
     chat_bot_name: str = "SSM Renewal Bot"
 
     # Operational

@@ -6,6 +6,7 @@ the agent/rule version, and the approver (if applicable).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime
 from typing import Any
@@ -41,7 +42,9 @@ class AuditLogger:
             "approver": approver or "",
             "details_json": str(details or {}),
         }
-        errors = self._client.insert_rows_json(self._table, [row])
+        # The BigQuery client is synchronous; run it in a thread so an audit write never stalls the
+        # event loop (other cases' requests share it).
+        errors = await asyncio.to_thread(self._client.insert_rows_json, self._table, [row])
         if errors:
             logger.warning("BigQuery insert errors for case %s: %s", case_id, errors)
         else:

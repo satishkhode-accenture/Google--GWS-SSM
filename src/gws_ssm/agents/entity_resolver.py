@@ -12,11 +12,11 @@ import logging
 from typing import Any
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 
 from gws_ssm.config import get_settings
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.infra.bigquery import AuditLogger
+from gws_ssm.llm import LlmOutputError, parse_json_object, run_agent
 
 logger = logging.getLogger(__name__)
 
@@ -79,14 +79,18 @@ class EntityResolverAgent:
             if d.get("domain") == domain and d.get("stage") == "4"
         ]
 
-        runner = InMemoryRunner(agent=self._agent)
         prompt = (
             f"Domain: {domain}\n"
             f"Customer name: {customer_name}\n\n"
             f"Past stage-4 deals ({len(stage4)}):\n{stage4[:20]}"
         )
-        result = await runner.run_async(prompt)
-        resolution: dict[str, Any] = result.final_response or {}
+        try:
+            resolution = parse_json_object(await run_agent(self._agent, prompt), "The entity resolver")
+        except LlmOutputError as exc:
+            # Never auto-pick on an unreadable answer: an empty resolution makes the orchestrator ask
+            # the analyst, who can choose or enter the entity by hand.
+            logger.warning("Case %s: %s; asking the analyst instead", case_id, exc)
+            resolution = {}
 
         await self._audit.log(
             case_id=case_id,

@@ -11,6 +11,7 @@ are needed here, so the fixture stubs them out and loads the real module on top.
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import sys
 import types
@@ -71,23 +72,12 @@ def intake(monkeypatch):
         "doubtful_fields": ["end_date"],
     }
 
-    class InMemoryRunner:
-        def __init__(self, agent) -> None:
-            self.agent = agent
-
-        async def run_async(self, prompt):
-            prompts.append(prompt)
-            return SimpleNamespace(final_response=final)
-
     stubs: dict[str, types.ModuleType] = {}
     for name in (
-        "google.adk", "google.adk.agents", "google.adk.tools", "google.adk.runners",
-        "google.cloud.documentai", "google.cloud.secretmanager",
+        "google.adk", "google.adk.agents", "google.cloud.documentai", "google.cloud.secretmanager",
     ):
         stubs[name] = types.ModuleType(name)
     stubs["google.adk.agents"].LlmAgent = lambda **kw: SimpleNamespace(**kw)
-    stubs["google.adk.tools"].FunctionTool = lambda fn: fn
-    stubs["google.adk.runners"].InMemoryRunner = InMemoryRunner
     stubs["google.cloud.documentai"].DocumentProcessorServiceClient = object
     stubs["gws_ssm.agents"] = _stub_package("gws_ssm.agents", SRC_PKG / "agents")
     stubs["gws_ssm.connectors"] = _stub_package("gws_ssm.connectors", SRC_PKG / "connectors")
@@ -105,6 +95,14 @@ def intake(monkeypatch):
     module = importlib.import_module("gws_ssm.agents.document_intake")
     monkeypatch.setattr(module, "_ocr_document", lambda file_bytes, mime_type: OCR)
 
+    reply = {"text": json.dumps(final)}
+
+    async def run_agent(agent, prompt):          # what the model "says"; see test_llm.py for the real thing
+        prompts.append(prompt)
+        return reply["text"]
+
+    monkeypatch.setattr(module, "run_agent", run_agent)
+
     def make(rag: FakeRag) -> tuple[object, FakeAudit]:
         agent = module.DocumentIntakeAgent.__new__(module.DocumentIntakeAgent)
         agent._vector = object()
@@ -114,7 +112,7 @@ def intake(monkeypatch):
         agent._agent = object()
         return agent, agent._audit
 
-    return SimpleNamespace(make=make, prompts=prompts)
+    return SimpleNamespace(make=make, prompts=prompts, reply=reply)
 
 
 async def _run(agent):
@@ -196,3 +194,54 @@ async def test_exception_types_are_not_special_cased(intake):
     agent, _ = intake.make(FakeRag(ingest_exc=ConnectionError("network")))
     await _run(agent)
     assert FULL_TEXT[:4000] in intake.prompts[0]
+
+
+# ── what the model returns ───────────────────────────────────────────────────
+
+async def test_fenced_json_from_the_model_is_accepted(intake):
+    intake.reply["text"] = "```json\n" + json.dumps(
+        {"doc_type": "pricing_sheet", "extracted_fields": {"seats": 5}, "doubtful_fields": []}
+    ) + "\n```"
+    agent, _ = intake.make(FakeRag())
+    doc = await _run(agent)
+    assert doc.doc_type == "pricing_sheet" and doc.extracted_fields == {"seats": 5}
+
+
+async def test_an_unreadable_answer_fails_the_upload_instead_of_saving_an_empty_document(intake):
+    from gws_ssm.llm import LlmOutputError
+
+    intake.reply["text"] = "Sorry, I can't help with that."
+    agent, audit = intake.make(FakeRag())
+    with pytest.raises(LlmOutputError):
+        await _run(agent)
+    assert audit.events == []        # nothing is recorded as extracted
+
+
+@pytest.mark.parametrize("reply", ["", "   ", "[1, 2]", '"just a string"'])
+async def test_empty_or_non_object_answers_also_fail(intake, reply):
+    from gws_ssm.llm import LlmOutputError
+
+    intake.reply["text"] = reply
+    agent, _ = intake.make(FakeRag())
+    with pytest.raises(LlmOutputError):
+        await _run(agent)
+
+
+async def test_wrong_types_in_the_answer_are_ignored_not_crashed_on(intake):
+    intake.reply["text"] = json.dumps({
+        "doc_type": "napkin_sketch",             # not one of the known types
+        "extracted_fields": ["not", "a", "dict"],
+        "doubtful_fields": ["end_date", 5, None, {"x": 1}],
+    })
+    agent, _ = intake.make(FakeRag())
+    doc = await _run(agent)
+    assert doc.doc_type == "supporting"
+    assert doc.extracted_fields == {}
+    assert doc.doubtful_fields == ["end_date"]
+
+
+async def test_missing_keys_use_safe_defaults(intake):
+    intake.reply["text"] = "{}"
+    agent, _ = intake.make(FakeRag())
+    doc = await _run(agent)
+    assert (doc.doc_type, doc.extracted_fields, doc.doubtful_fields) == ("supporting", {}, [])

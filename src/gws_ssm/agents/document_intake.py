@@ -8,16 +8,17 @@ Doubtful fields (confidence < threshold) go to the analyst queue.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from google.cloud import documentai
 from google.adk.agents import LlmAgent
-from google.adk.tools import FunctionTool
 
 from gws_ssm.config import get_settings
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.connectors.workspace import WorkspaceConnector
+from gws_ssm.llm import parse_json_object, run_agent
 from gws_ssm.models.case import Document
 from gws_ssm.infra.bigquery import AuditLogger
 from gws_ssm.rag import RagPipeline
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 _settings = get_settings()
 
 _PROCESSOR_ID = "projects/{proj}/locations/us/processors/gws-ssm-doc-processor"
+_DOC_TYPES = ("pricing_sheet", "order_form", "supporting")
 
 _INSTRUCTION = """
 You are the Document Intake Agent for GWS SSM renewals.
@@ -80,21 +82,11 @@ class DocumentIntakeAgent:
         self._workspace = WorkspaceConnector()
         self._audit = AuditLogger()
         self._rag = RagPipeline()
-
-        async def classify_and_extract(
-            ocr_result: dict[str, Any],
-            case_context: dict[str, Any],
-        ) -> dict[str, Any]:
-            """Tool: classify doc type and extract fields using Gemini reasoning."""
-            # This is called by the LlmAgent internally; it receives the structured
-            # OCR output and the case context, and returns the structured extraction.
-            return {}  # Agent fills this via its LLM call
-
+        # No tools: the OCR text and case context are in the prompt, and the answer is the JSON reply.
         self._agent = LlmAgent(
             name="document_intake_agent",
             model=_settings.gemini_model,
             instruction=_INSTRUCTION,
-            tools=[FunctionTool(classify_and_extract)],
         )
 
     async def process(
@@ -105,11 +97,9 @@ class DocumentIntakeAgent:
         filename: str,
         vector_case: dict[str, Any],
     ) -> Document:
-        ocr_result = _ocr_document(file_bytes, mime_type)
+        # Document AI's client is synchronous; keep it off the event loop.
+        ocr_result = await asyncio.to_thread(_ocr_document, file_bytes, mime_type)
 
-        from google.adk.runners import InMemoryRunner
-
-        runner = InMemoryRunner(agent=self._agent)
         ocr_text = ocr_result["full_text"][:4000]  # fallback if RAG is unavailable
         try:
             await self._rag.ingest(case_id, filename, ocr_result)
@@ -124,14 +114,17 @@ class DocumentIntakeAgent:
             f"Relevant passages from the document (with page numbers):\n{ocr_text}\n\n"
             f"Vector case context: {vector_case}"
         )
-        result = await runner.run_async(prompt)
-        extraction: dict[str, Any] = result.final_response or {}
+        # An unreadable answer raises LlmOutputError, so the upload fails visibly and can be retried
+        # instead of recording a document that silently has no fields.
+        extraction = parse_json_object(await run_agent(self._agent, prompt), "The document intake agent")
 
+        fields = extraction.get("extracted_fields")
+        doubtful = extraction.get("doubtful_fields")
         doc = Document(
             doc_id=filename,
-            doc_type=extraction.get("doc_type", "supporting"),
-            extracted_fields=extraction.get("extracted_fields", {}),
-            doubtful_fields=extraction.get("doubtful_fields", []),
+            doc_type=extraction["doc_type"] if extraction.get("doc_type") in _DOC_TYPES else "supporting",
+            extracted_fields=fields if isinstance(fields, dict) else {},
+            doubtful_fields=[f for f in doubtful if isinstance(f, str)] if isinstance(doubtful, list) else [],
         )
 
         await self._audit.log(

@@ -12,6 +12,8 @@ Endpoints:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
@@ -24,6 +26,7 @@ from gws_ssm.config import get_settings
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.firestore import StateStore
+from gws_ssm.llm import LlmOutputError
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
 from gws_ssm.models.checkpoint import CheckpointType
 from gws_ssm.review import build_router
@@ -49,12 +52,25 @@ app = FastAPI(
 _scanner = OpportunityScanner()
 _orchestrator = RenewalOrchestrator()
 _store = StateStore()
+_vector = VectorConnector()          # one shared HTTP client, not one per request
+_intake: Any = None
+
+
+def _get_intake() -> Any:
+    """The document intake agent, built on first use (it loads the embedding model and clients)."""
+    global _intake
+    if _intake is None:
+        from gws_ssm.agents.document_intake import DocumentIntakeAgent
+
+        _intake = DocumentIntakeAgent()
+    return _intake
+
 
 app.include_router(
     build_router(
         _store,
         run_case=_orchestrator.run,
-        submit_quote=VectorConnector().submit_quote,
+        submit_quote=_vector.submit_quote,
         post_update=WorkspaceConnector().send_chat_message,
     )
 )
@@ -128,28 +144,35 @@ class DocumentPayload(BaseModel):
 @app.post("/cases/{case_id}/document")
 async def ingest_document(case_id: str, payload: DocumentPayload) -> dict[str, Any]:
     """Ingest a document and run the Document Intake Agent."""
-    import base64
-
     state = await _store.load(case_id)
     if state is None:
         raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
 
-    from gws_ssm.agents.document_intake import DocumentIntakeAgent
-    from gws_ssm.connectors.vector import VectorConnector
+    try:
+        file_bytes = base64.b64decode(payload.content_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail="content_base64 is not valid base64") from None
+    if not file_bytes:
+        raise HTTPException(status_code=422, detail="The document is empty")
 
-    intake = DocumentIntakeAgent()
-    vector = VectorConnector()
-    raw_case = await vector.get_case(case_id)
+    raw_case = await _vector.get_case(case_id)
+    try:
+        doc = await _get_intake().process(
+            case_id=case_id,
+            file_bytes=file_bytes,
+            mime_type=payload.mime_type,
+            filename=payload.filename,
+            vector_case=raw_case,
+        )
+    except LlmOutputError as exc:
+        logger.warning("Case %s: intake could not read %s: %s", case_id, payload.filename, exc)
+        raise HTTPException(
+            status_code=502,
+            detail="The document could not be read automatically. Nothing was saved; try uploading it again.",
+        ) from exc
 
-    file_bytes = base64.b64decode(payload.content_base64)
-    doc = await intake.process(
-        case_id=case_id,
-        file_bytes=file_bytes,
-        mime_type=payload.mime_type,
-        filename=payload.filename,
-        vector_case=raw_case,
-    )
-    state.case.documents.append(doc)
+    # Uploading the same file again replaces it (its indexed text is replaced too).
+    state.case.documents = [d for d in state.case.documents if d.doc_id != doc.doc_id] + [doc]
     if doc.doubtful_fields:
         state.add_checkpoint(
             CheckpointType.FIELD_REVIEW,
