@@ -20,10 +20,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from gws_ssm.identity import Identity
 from gws_ssm.effects import EffectNotRecorded, once
 from gws_ssm.models.case import CaseStatus, Channel
 from gws_ssm.models.checkpoint import Checkpoint, CheckpointType
@@ -978,14 +979,27 @@ def build_router(
     run_case: Callable[[str], Awaitable[None]] | None = None,
     submit_quote: Callable[[str, str], Awaitable[Any]] | None = None,
     post_update: Callable[[str, str], Awaitable[Any]] | None = None,
+    authenticate: Callable[..., Awaitable[Identity]] | None = None,
 ) -> APIRouter:
     """``run_case`` is called in the background after a decision so the case moves on.
 
     ``submit_quote(quote_id, approval_reason)`` submits an approved quote to Vector, and
     ``post_update(chat_space_id, text)`` posts the close-out update to the case's Chat space. Each is
     only called outside shadow mode, before anything is saved, so a failure leaves the case untouched.
+
+    ``authenticate`` (see ``gws_ssm.identity``) is required on every route here. When it yields a
+    verified identity, that email is what gets recorded and the ``analyst_email`` the client sent is
+    ignored. Without it the client's claim is used, which is only fit for local use.
     """
-    router = APIRouter()
+    async def anonymous() -> Identity:
+        return Identity()
+
+    authenticate = authenticate or anonymous
+    router = APIRouter(dependencies=[Depends(authenticate)])
+
+    @router.get("/review/whoami")
+    async def whoami(identity: Identity = Depends(authenticate)) -> dict[str, Any]:
+        return {"email": identity.email, "verified": identity.verified}
 
     @router.get("/review", include_in_schema=False)
     async def review_page() -> FileResponse:
@@ -999,8 +1013,10 @@ def build_router(
 
     @router.post("/cases/{case_id}/documents/review")
     async def review_document(
-        case_id: str, payload: ReviewPayload, background_tasks: BackgroundTasks
+        case_id: str, payload: ReviewPayload, background_tasks: BackgroundTasks,
+        identity: Identity = Depends(authenticate),
     ) -> dict[str, Any]:
+        payload.analyst_email = identity.attribute(payload.analyst_email)
         state = await store.load(case_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
@@ -1017,8 +1033,10 @@ def build_router(
 
     @router.post("/cases/{case_id}/checkpoints/{checkpoint_id}/resolve")
     async def resolve_checkpoint(
-        case_id: str, checkpoint_id: str, payload: ResolvePayload, background_tasks: BackgroundTasks
+        case_id: str, checkpoint_id: str, payload: ResolvePayload, background_tasks: BackgroundTasks,
+        identity: Identity = Depends(authenticate),
     ) -> dict[str, Any]:
+        payload.analyst_email = identity.attribute(payload.analyst_email)
         state = await store.load(case_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Case {case_id} not found")

@@ -336,6 +336,24 @@ With `google-adk` installed, [`tests/test_llm.py`](tests/test_llm.py) also runs 
 **real** ADK with only the model faked (13 extra tests, skipped otherwise). Run the suite both with
 and without it before relying on a change to how agents are called.
 
+## Who is the analyst
+
+The email on every decision and audit entry used to be whatever the page sent. With `AUTH_MODE` set it
+comes from a token Google signed, checked in `gws_ssm/identity.py`; the email in the request body is
+ignored and the review page shows it read-only.
+
+| `AUTH_MODE` | Source | Needs |
+|---|---|---|
+| `off` (default) | the email typed on the page, unverified | nothing; **local use only** (a warning is logged) |
+| `iap` | `X-Goog-IAP-JWT-Assertion` (service behind Identity-Aware Proxy) | `AUTH_AUDIENCE=/projects/N/global/backendServices/ID` |
+| `google` | `Authorization: Bearer <Google ID token>` (Cloud Run IAM) | `AUTH_AUDIENCE=<service URL>` |
+
+`ANALYST_ALLOWED_DOMAINS` / `ANALYST_ALLOWED_EMAILS` limit who may use the review screens (empty = any
+signed-in user). No token, a bad one or an unverified email is 401; a signed-in user not on the list
+is 403. `/advance` needs a valid sign-in but not the list (Cloud Workflows calls it). `/cases/scan`,
+`/cases/{id}/run`, `/document` and `GET /cases/{id}` are machine or cockpit endpoints and rely on Cloud
+Run IAM alone. Verification is tested with a fake verifier; real IAP/ID tokens have not been checked.
+
 ## Replaced quotes and agreements
 
 Sending a quote back for new pricing, or re-drafting an agreement, replaces something already created in

@@ -1363,6 +1363,13 @@
 
   // ---- init ----
   try { $("analyst").value = localStorage.getItem("analystEmail") || ""; } catch (_) {}
+  // When the service verifies who you are, that email is used and cannot be edited.
+  api("/review/whoami").then((w) => {
+    if (w && w.verified) {
+      $("analyst").value = w.email; $("analyst").readOnly = true;
+      $("analyst").title = "Signed in as " + w.email;
+    }
+  }).catch(() => { /* not signed in or auth off: the page still works as before */ });
   $("analyst").addEventListener("change", () => { try { localStorage.setItem("analystEmail", analystEmail()); } catch (_) {} });
   $("refresh").addEventListener("click", load);
   $("search").addEventListener("input", renderList);

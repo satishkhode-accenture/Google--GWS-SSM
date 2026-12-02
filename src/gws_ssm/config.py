@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     approval_nudge_hours: int = 24
     ocr_confidence_threshold: float = 0.85
     shadow_mode: bool = True
+    auth_mode: str = "off"               # off | iap | google  (see gws_ssm/identity.py)
+    auth_audience: str = ""              # IAP audience or the service URL
+    analyst_allowed_domains: str = ""    # comma-separated; empty = any signed-in user
+    analyst_allowed_emails: str = ""
     log_level: str = "INFO"
 
 

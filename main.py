@@ -20,7 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -28,6 +28,7 @@ from gws_ssm.config import get_settings
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.firestore import StateStore
+from gws_ssm.identity import Identity, build_authenticator
 from gws_ssm.llm import LlmOutputError
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
 from gws_ssm.models.checkpoint import CheckpointType
@@ -100,9 +101,21 @@ async def _update_case(case_id: str, change: Callable[[RenewalState], None]) -> 
     raise CaseConflictError(f"Case {case_id} kept changing")
 
 
+_settings = get_settings()
+# Analysts (the review screens) must be signed in and on the allow-list; /advance is also called by
+# Cloud Workflows, so it needs a valid sign-in but no allow-list.
+_authenticate_analyst = build_authenticator(
+    _settings.auth_mode, _settings.auth_audience,
+    _settings.analyst_allowed_domains, _settings.analyst_allowed_emails,
+)
+_authenticate_any = build_authenticator(_settings.auth_mode, _settings.auth_audience)
+if _settings.auth_mode == "off":
+    logger.warning("AUTH_MODE=off: the analyst email is whatever the client sends. Do not expose this service.")
+
 app.include_router(
     build_router(
         _store,
+        authenticate=_authenticate_analyst,
         run_case=_orchestrator.run,
         submit_quote=_vector.submit_quote,
         post_update=WorkspaceConnector().send_chat_message,
@@ -150,17 +163,20 @@ async def advance_case(
     case_id: str,
     payload: AdvancePayload,
     background_tasks: BackgroundTasks,
+    identity: Identity = Depends(_authenticate_any),
 ) -> dict[str, Any]:
     """Bulk-resolve every open checkpoint and continue (used by Cloud Workflows / legacy clients).
 
     The review screen resolves one checkpoint at a time instead:
     POST /cases/{id}/checkpoints/{checkpoint_id}/resolve.
     """
+    by = identity.attribute(payload.analyst_email)
+
     def change(state: RenewalState) -> None:
-        state.resolve_all_checkpoints(by=payload.analyst_email)
+        state.resolve_all_checkpoints(by=by)
         if payload.resolution:
             state.case.metadata.update(payload.resolution)
-        state.add_audit("analyst", "checkpoint_resolved", details={"by": payload.analyst_email})
+        state.add_audit("analyst", "checkpoint_resolved", details={"by": by, "verified": identity.verified})
 
     state = await _update_case(case_id, change)
     background_tasks.add_task(_orchestrator.run, case_id)
