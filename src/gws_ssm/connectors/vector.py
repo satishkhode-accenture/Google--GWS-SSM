@@ -16,7 +16,7 @@ from datetime import date, datetime
 from typing import Any
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gws_ssm.connectors.retry import retry_reads, retry_writes
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.secret_manager import get_secret
@@ -41,14 +41,14 @@ class VectorConnector:
             )
         return self._client
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_case(self, case_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/cases/{case_id}")
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def list_renewal_opportunities(self, window_days: int = 90) -> list[dict[str, Any]]:
         """Return opportunities whose contract end date falls within the scan window."""
         client = await self._client_()
@@ -59,7 +59,7 @@ class VectorConnector:
         resp.raise_for_status()
         return resp.json().get("opportunities", [])
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def list_closed_deals(self, domain: str, stage: str = "4") -> list[dict[str, Any]]:
         """Past opportunities for one domain that reached ``stage`` (4 = closed).
 
@@ -74,14 +74,14 @@ class VectorConnector:
         resp.raise_for_status()
         return resp.json().get("opportunities", [])
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_opportunity(self, opp_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/opportunities/{opp_id}")
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_writes()
     async def create_opportunity(self, payload: dict[str, Any]) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.post("/opportunities", json=payload)
@@ -89,21 +89,21 @@ class VectorConnector:
         logger.info("Created opportunity %s", resp.json().get("id"))
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def update_opportunity(self, opp_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.patch(f"/opportunities/{opp_id}", json=payload)
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_entitlements(self, domain: str) -> list[dict[str, Any]]:
         client = await self._client_()
         resp = await client.get("/entitlements", params={"domain": domain})
         resp.raise_for_status()
         return resp.json().get("entitlements", [])
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_writes()
     async def create_quote(self, opp_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.post(f"/opportunities/{opp_id}/quotes", json=payload)
@@ -111,7 +111,7 @@ class VectorConnector:
         logger.info("Created quote %s", resp.json().get("id"))
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_writes()
     async def submit_quote(self, quote_id: str, approval_reason: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.post(
@@ -121,14 +121,14 @@ class VectorConnector:
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_deal_room_status(self, quote_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/quotes/{quote_id}/deal_room")
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_writes()
     async def create_legal_agreement(self, quote_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.post(f"/quotes/{quote_id}/agreements", json=payload)

@@ -7,11 +7,11 @@ The document key is the Vector case_id.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any
 
 from google.cloud import firestore
 
+from gws_ssm.clock import utcnow
 from gws_ssm.config import get_settings
 from gws_ssm.models.renewal_state import RenewalState, check_version, merge_effects
 
@@ -44,7 +44,7 @@ class StateStore:
         ``state.version`` is advanced so the same object can be saved again.
         """
         expected = state.version
-        state.updated_at = datetime.utcnow()
+        state.updated_at = utcnow()
         data = state.model_dump(mode="json")
         data["version"] = expected + 1
         ref = self._ref(state.case_id)
@@ -73,7 +73,7 @@ class StateStore:
         state.effects[key] = value
 
     async def update_field(self, case_id: str, **fields: Any) -> None:
-        fields["updated_at"] = datetime.utcnow().isoformat()
+        fields["updated_at"] = utcnow().isoformat()
         fields["version"] = firestore.Increment(1)  # a write that skips the version would defeat the lock
         await self._ref(case_id).update(fields)
 

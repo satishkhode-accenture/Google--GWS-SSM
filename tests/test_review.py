@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -168,7 +168,7 @@ def client_for(store: FakeStore) -> TestClient:
 
 
 def test_queue_lists_only_cases_needing_review_oldest_first():
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     store = FakeStore(
         make_state("new", docs=[doc()], updated_at=now),
         make_state("old", pending=["Do a thing"], updated_at=now - timedelta(hours=5)),

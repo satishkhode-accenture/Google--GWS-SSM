@@ -12,6 +12,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
+from gws_ssm.clock import utcnow
 from gws_ssm.connectors.google_admin import GoogleAdminConnector
 from gws_ssm.connectors.orders_reporting import OrdersReportingConnector
 from gws_ssm.connectors.vector import VectorConnector
@@ -103,6 +104,6 @@ def _is_timed_out(started_at: str | None) -> bool:
         return False
     try:
         start = datetime.fromisoformat(started_at)
-        return (datetime.utcnow() - start) > timedelta(hours=_PROVISIONING_TIMEOUT_HOURS)
+        return (utcnow() - start) > timedelta(hours=_PROVISIONING_TIMEOUT_HOURS)
     except ValueError:
         return False

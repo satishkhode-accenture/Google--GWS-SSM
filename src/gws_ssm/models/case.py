@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
+from gws_ssm.clock import utcnow
 from pydantic import BaseModel, Field
 
 
@@ -85,8 +86,8 @@ class RenewalCase(BaseModel):
     sales_specialist_email: str | None = None
     chat_space_id: str | None = None
     status: CaseStatus = CaseStatus.NEW
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
     documents: list[Document] = Field(default_factory=list)
     prior_contract: PriorContractData | None = None
     opportunity_id: str | None = None

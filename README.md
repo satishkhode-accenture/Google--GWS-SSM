@@ -350,9 +350,11 @@ ignored and the review page shows it read-only.
 
 `ANALYST_ALLOWED_DOMAINS` / `ANALYST_ALLOWED_EMAILS` limit who may use the review screens (empty = any
 signed-in user). No token, a bad one or an unverified email is 401; a signed-in user not on the list
-is 403. `/advance` needs a valid sign-in but not the list (Cloud Workflows calls it). `/cases/scan`,
-`/cases/{id}/run`, `/document` and `GET /cases/{id}` are machine or cockpit endpoints and rely on Cloud
-Run IAM alone. Verification is tested with a fake verifier; real IAP/ID tokens have not been checked.
+is 403. The machine endpoints (`/advance`, `/cases/scan`, `/cases/{id}/run`, `/document`,
+`GET /cases/{id}`) need a valid sign-in but not the list, so Cloud Scheduler and Workflows must send an
+OIDC token for `AUTH_AUDIENCE`; `/health` stays open. With `SHADOW_MODE=false` the service refuses to
+start while `AUTH_MODE=off`. Verification is tested with a fake verifier; real IAP/IAM tokens have not
+been checked.
 
 ## Replaced quotes and agreements
 
@@ -363,6 +365,15 @@ close-out screen refuses to finish the case until those tasks are marked done. S
 clears the case's quote ID, and a quote rebuilt afterwards is always a new one, even for identical
 pricing. Shadow mode creates nothing, so it flags nothing. Withdrawing is still manual: add
 `cancel_quote` / `void_agreement` calls once Vector's API for them is known.
+
+## Retries and timestamps
+
+Connector calls used to retry any error three times, including 404s and POSTs whose response was lost,
+which could create a second quote or opportunity. `connectors/retry.py` now retries reads on network
+errors, timeouts, 429 and 5xx, and retries creates/submits (opportunity, quote, submit, agreement,
+Skyvine request) only when the request provably never arrived (could not connect) or got 429. After three
+attempts the original error is raised. Timestamps come from `gws_ssm.clock.utcnow()` (naive UTC, as
+before) instead of the deprecated `datetime.utcnow()`; the test run has no warnings.
 
 ## Concurrent edits
 

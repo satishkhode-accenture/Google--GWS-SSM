@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, computed_field, model_validator
 
+from gws_ssm.clock import utcnow
 from .case import CaseStatus, PriorContractData, RenewalCase
 from .checkpoint import Checkpoint, CheckpointStatus, CheckpointType
 from .quote import RenewalQuote
@@ -60,7 +61,7 @@ class RenewalStage(StrEnum):
 
 
 class AuditEntry(BaseModel):
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=utcnow)
     actor: str  # agent/service name
     action: str
     source_ref: str | None = None  # source system record id
@@ -87,8 +88,8 @@ class RenewalState(BaseModel):
     # written straight to the database the moment a call succeeds, outside the version check.
     effects: dict[str, Any] = Field(default_factory=dict)
     version: int = 0  # bumped by every save; a save from a stale copy is refused (see check_version)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
 
     @model_validator(mode="before")
     @classmethod
@@ -137,17 +138,17 @@ class RenewalState(BaseModel):
             return existing
         cp = Checkpoint(type=type, title=title, key=key, payload=payload or {})
         self.checkpoints.append(cp)
-        self.updated_at = datetime.utcnow()
+        self.updated_at = utcnow()
         return cp
 
     def resolve_checkpoint(
         self, cp: Checkpoint, by: str = "", decision: dict[str, Any] | None = None
     ) -> None:
         cp.status = CheckpointStatus.RESOLVED
-        cp.resolved_at = datetime.utcnow()
+        cp.resolved_at = utcnow()
         cp.resolved_by = by or None
         cp.decision = decision
-        self.updated_at = datetime.utcnow()
+        self.updated_at = utcnow()
 
     def resolve_all_checkpoints(self, by: str = "") -> int:
         """Bulk-resolve everything open (the legacy ``/advance`` behaviour)."""
@@ -166,4 +167,4 @@ class RenewalState(BaseModel):
         self.audit_trail.append(
             AuditEntry(actor=actor, action=action, source_ref=source_ref, details=details)
         )
-        self.updated_at = datetime.utcnow()
+        self.updated_at = utcnow()

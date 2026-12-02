@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gws_ssm.connectors.retry import retry_reads, retry_writes
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.secret_manager import get_secret
@@ -41,14 +41,14 @@ class SkyvineConnector:
             )
         return self._client
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_writes()
     async def submit_pricing_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.post("/pricing-requests", json=payload)
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_request_status(self, request_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/pricing-requests/{request_id}")

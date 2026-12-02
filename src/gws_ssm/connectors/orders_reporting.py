@@ -10,7 +10,7 @@ import logging
 from typing import Any
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gws_ssm.connectors.retry import retry_reads, retry_writes
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.secret_manager import get_secret
@@ -35,21 +35,21 @@ class OrdersReportingConnector:
             )
         return self._client
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_subscription_details(self, domain: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get("/subscriptions", params={"domain": domain})
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_order(self, order_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/orders/{order_id}")
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_provisioning_status(self, order_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/orders/{order_id}/provisioning")

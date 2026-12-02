@@ -56,6 +56,15 @@ def verify_google_token(token: str, audience: str, mode: str) -> dict[str, Any]:
     return id_token.verify_oauth2_token(token, request, audience=audience)
 
 
+def require_auth_for_live(shadow_mode: bool, auth_mode: str) -> None:
+    """A service that really writes to Vector and Chat must not trust a typed-in email."""
+    if not shadow_mode and (auth_mode or "off").strip().lower() == "off":
+        raise RuntimeError(
+            "SHADOW_MODE=false needs AUTH_MODE=iap or google: with AUTH_MODE=off anyone who can reach "
+            "the service can approve quotes and post to Chat as anyone."
+        )
+
+
 def _csv(value: str) -> set[str]:
     return {v.strip().lower() for v in (value or "").split(",") if v.strip()}
 

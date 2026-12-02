@@ -6,6 +6,7 @@ needed to show a screen for it (``payload``) and records the analyst's answer (`
 
 from __future__ import annotations
 
+from gws_ssm.clock import utcnow
 import uuid
 from datetime import datetime
 from enum import StrEnum
@@ -42,7 +43,7 @@ class Checkpoint(BaseModel):
     key: str = ""                   # distinguishes several checkpoints of one type (e.g. a doc_id)
     payload: dict[str, Any] = Field(default_factory=dict)   # data the screen needs
     status: CheckpointStatus = CheckpointStatus.OPEN
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
     resolved_at: datetime | None = None
     resolved_by: str | None = None
     decision: dict[str, Any] | None = None

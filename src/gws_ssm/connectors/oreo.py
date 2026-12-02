@@ -10,7 +10,7 @@ import logging
 from typing import Any
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gws_ssm.connectors.retry import retry_reads, retry_writes
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.secret_manager import get_secret
@@ -35,7 +35,7 @@ class OreoConnector:
             )
         return self._client
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_deals_for_domain(self, domain: str) -> list[dict[str, Any]]:
         """Return all prior and active deals for a domain."""
         client = await self._client_()
@@ -43,7 +43,7 @@ class OreoConnector:
         resp.raise_for_status()
         return resp.json().get("deals", [])
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_deal(self, deal_id: str) -> dict[str, Any]:
         client = await self._client_()
         resp = await client.get(f"/deals/{deal_id}")

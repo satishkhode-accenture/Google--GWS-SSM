@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
 from typing import Any
 
 from google.cloud import bigquery
 
+from gws_ssm.clock import utcnow
 from gws_ssm.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ class AuditLogger:
         details: dict[str, Any] | None = None,
     ) -> None:
         row = {
-            "event_time": datetime.utcnow().isoformat(),
+            "event_time": utcnow().isoformat(),
             "case_id": case_id,
             "actor": actor,
             "action": action,

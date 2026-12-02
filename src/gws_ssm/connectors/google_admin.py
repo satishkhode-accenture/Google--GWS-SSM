@@ -10,7 +10,7 @@ import logging
 from typing import Any
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gws_ssm.connectors.retry import retry_reads, retry_writes
 
 from gws_ssm.config import get_settings
 from gws_ssm.infra.secret_manager import get_secret
@@ -37,7 +37,7 @@ class GoogleAdminConnector:
             )
         return self._client
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_customer(self, domain: str) -> dict[str, Any]:
         """Return the Dasher customer record for a domain."""
         client = await self._client_()
@@ -45,7 +45,7 @@ class GoogleAdminConnector:
         resp.raise_for_status()
         return resp.json()
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def list_subscriptions(self, domain: str) -> list[dict[str, Any]]:
         """Return active subscriptions including plan, channel and billing details."""
         client = await self._client_()
@@ -56,7 +56,7 @@ class GoogleAdminConnector:
         resp.raise_for_status()
         return resp.json().get("subscriptions", [])
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    @retry_reads()
     async def get_secondary_email(self, domain: str) -> str | None:
         """Return the off-domain email (secondary admin contact)."""
         client = await self._client_()

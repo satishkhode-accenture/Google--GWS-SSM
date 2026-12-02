@@ -11,6 +11,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
+from gws_ssm.clock import utcnow
 from gws_ssm.config import get_settings
 from gws_ssm.connectors.skyvine import SkyvineConnector
 from gws_ssm.connectors.vector import VectorConnector
@@ -61,7 +62,7 @@ class ApprovalTracker:
         # Nudge logic
         last_updated = state.updated_at
         nudge_threshold = timedelta(hours=_settings.approval_nudge_hours)
-        if not result["approved"] and (datetime.utcnow() - last_updated) > nudge_threshold:
+        if not result["approved"] and (utcnow() - last_updated) > nudge_threshold:
             result["needs_nudge"] = True
 
         await self._audit.log(

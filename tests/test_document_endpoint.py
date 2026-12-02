@@ -71,7 +71,7 @@ def app(monkeypatch):
     monkeypatch.setattr(main, "_store", store)
     monkeypatch.setattr(main, "_vector", Vector())
     monkeypatch.setattr(main, "_get_intake", lambda: intake)
-    return types.SimpleNamespace(client=TestClient(main.app), store=store, intake=intake)
+    return types.SimpleNamespace(client=TestClient(main.app), store=store, intake=intake, main=main)
 
 
 def upload(app, content: bytes = b"%PDF-1.4", filename="order.pdf", case="c1"):
@@ -290,3 +290,28 @@ def test_a_stray_conflict_is_a_409_not_a_500(app):
     _rival_saves_first(app, 99)
     res = app.client.post("/cases/c1/advance", json={})
     assert res.status_code == 409
+
+
+# ── sign-in on the machine endpoints ─────────────────────────────────────────
+
+def test_every_case_endpoint_needs_a_sign_in_when_auth_is_on(app):
+    from fastapi import HTTPException
+
+    async def refuse():
+        raise HTTPException(status_code=401, detail="Sign in required")
+
+    app.main.app.dependency_overrides[app.main._authenticate_any] = refuse
+    try:
+        calls = [
+            app.client.post("/cases/scan"),
+            app.client.post("/cases/c1/run"),
+            app.client.post("/cases/c1/advance", json={}),
+            app.client.get("/cases/c1"),
+            upload(app),
+        ]
+    finally:
+        app.main.app.dependency_overrides.clear()
+
+    assert [r.status_code for r in calls] == [401] * 5
+    assert app.store.saved == 0 and app.intake.calls == []
+    assert app.client.get("/health").status_code == 200        # the liveness probe stays open

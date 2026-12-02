@@ -128,3 +128,17 @@ def test_a_misconfiguration_fails_at_startup_not_per_request():
 def test_attribute_prefers_the_verified_email():
     assert Identity("a@x.com", True).attribute("b@x.com") == "a@x.com"
     assert Identity().attribute("  b@x.com ") == "b@x.com"
+
+
+@pytest.mark.parametrize("shadow, mode, fails", [
+    (True, "off", False), (True, "iap", False), (False, "iap", False), (False, "google", False),
+    (False, "off", True), (False, "", True), (False, " OFF ", True),
+])
+def test_a_live_service_refuses_to_start_without_authentication(shadow, mode, fails):
+    from gws_ssm.identity import require_auth_for_live
+
+    if fails:
+        with pytest.raises(RuntimeError, match="AUTH_MODE"):
+            require_auth_for_live(shadow, mode)
+    else:
+        require_auth_for_live(shadow, mode)

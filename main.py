@@ -28,7 +28,7 @@ from gws_ssm.config import get_settings
 from gws_ssm.connectors.vector import VectorConnector
 from gws_ssm.connectors.workspace import WorkspaceConnector
 from gws_ssm.infra.firestore import StateStore
-from gws_ssm.identity import Identity, build_authenticator
+from gws_ssm.identity import Identity, build_authenticator, require_auth_for_live
 from gws_ssm.llm import LlmOutputError
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
 from gws_ssm.models.checkpoint import CheckpointType
@@ -109,6 +109,7 @@ _authenticate_analyst = build_authenticator(
     _settings.analyst_allowed_domains, _settings.analyst_allowed_emails,
 )
 _authenticate_any = build_authenticator(_settings.auth_mode, _settings.auth_audience)
+require_auth_for_live(_settings.shadow_mode, _settings.auth_mode)
 if _settings.auth_mode == "off":
     logger.warning("AUTH_MODE=off: the analyst email is whatever the client sends. Do not expose this service.")
 
@@ -132,7 +133,7 @@ async def health() -> dict[str, str]:
 
 # ── Scanner (Cloud Scheduler trigger) ─────────────────────────────────────────
 
-@app.post("/cases/scan")
+@app.post("/cases/scan", dependencies=[Depends(_authenticate_any)])
 async def scan_cases(background_tasks: BackgroundTasks) -> dict[str, Any]:
     """Find new renewal cases and open them in Firestore."""
     new_ids = await _scanner.scan()
@@ -143,7 +144,7 @@ async def scan_cases(background_tasks: BackgroundTasks) -> dict[str, Any]:
 
 # ── Case lifecycle ────────────────────────────────────────────────────────────
 
-@app.post("/cases/{case_id}/run")
+@app.post("/cases/{case_id}/run", dependencies=[Depends(_authenticate_any)])
 async def run_case(case_id: str, background_tasks: BackgroundTasks) -> dict[str, str]:
     """Advance the case one stage (called by Cloud Workflows or event triggers)."""
     state = await _store.load(case_id)
@@ -189,7 +190,7 @@ class DocumentPayload(BaseModel):
     content_base64: str  # base64-encoded file bytes
 
 
-@app.post("/cases/{case_id}/document")
+@app.post("/cases/{case_id}/document", dependencies=[Depends(_authenticate_any)])
 async def ingest_document(case_id: str, payload: DocumentPayload) -> dict[str, Any]:
     """Ingest a document and run the Document Intake Agent."""
     state = await _store.load(case_id)
@@ -241,7 +242,7 @@ async def ingest_document(case_id: str, payload: DocumentPayload) -> dict[str, A
 
 # ── State read (analyst cockpit) ──────────────────────────────────────────────
 
-@app.get("/cases/{case_id}")
+@app.get("/cases/{case_id}", dependencies=[Depends(_authenticate_any)])
 async def get_case(case_id: str) -> dict[str, Any]:
     state = await _store.load(case_id)
     if state is None:
