@@ -313,3 +313,51 @@ async def test_the_orchestrator_does_not_create_a_second_opportunity_when_its_sa
     saved = await store.load("c1")
     assert created == [1]                                   # one opportunity in Vector, not two
     assert saved.case.opportunity_id == "OPP-1" and saved.stage == RenewalStage.QUOTE
+
+
+# ── run_to_wait ──────────────────────────────────────────────────────────────
+
+async def test_run_to_wait_keeps_going_until_a_stage_makes_no_progress(orchestrator_module):
+    # Regression: after an analyst's decision the case advanced one stage and then sat idle until
+    # something else called the orchestrator again.
+    store = VersionedStore(make_state())
+    o = orchestrator(orchestrator_module, store)
+    ran = []
+
+    async def advance(state, to):
+        ran.append(state.stage)
+        state.stage = to
+        await store.save(state)
+
+    async def waiting(state):
+        ran.append(state.stage)                  # waiting on someone: saves nothing, stage unchanged
+
+    o._stage_intake = lambda s: advance(s, RenewalStage.RESEARCH)
+    o._stage_research = lambda s: advance(s, RenewalStage.PRICING)
+    o._stage_pricing = waiting
+
+    await o.run_to_wait("c1")
+
+    assert ran == [RenewalStage.INTAKE, RenewalStage.RESEARCH, RenewalStage.PRICING]
+    assert (await store.load("c1")).stage == RenewalStage.PRICING
+
+
+async def test_run_to_wait_stops_at_a_finished_case_and_is_bounded(orchestrator_module):
+    store = VersionedStore(make_state(stage=RenewalStage.DONE))
+    o = orchestrator(orchestrator_module, store)
+    o.run = lambda case_id: (_ for _ in ()).throw(AssertionError("must not run a finished case"))
+    await o.run_to_wait("c1")
+
+    store = VersionedStore(make_state())
+    o = orchestrator(orchestrator_module, store)
+    calls = []
+
+    async def flip(case_id):                      # a stage that always "changes" the case
+        s = await store.load(case_id)
+        s.stage = RenewalStage.PRICING if s.stage == RenewalStage.RESEARCH else RenewalStage.RESEARCH
+        await store.save(s)
+        calls.append(1)
+
+    o.run = flip
+    await o.run_to_wait("c1", max_steps=5)
+    assert len(calls) == 5

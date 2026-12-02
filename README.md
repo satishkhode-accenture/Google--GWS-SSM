@@ -375,6 +375,17 @@ Skyvine request) only when the request provably never arrived (could not connect
 attempts the original error is raised. Timestamps come from `gws_ssm.clock.utcnow()` (naive UTC, as
 before) instead of the deprecated `datetime.utcnow()`; the test run has no warnings.
 
+## Demo
+
+`python demo/run_demo.py` serves the real review screens and the real orchestrator on sample data, with
+Vector, Skyvine, Gemini, Firestore and Chat replaced by fakes (nothing leaves the machine). Open
+`http://localhost:8765/review`. `demo/WALKTHROUGH.md` is the script for a live presentation;
+`python demo/selftest.py` checks every step of it (also run by the test suite).
+
+`RenewalOrchestrator.run_to_wait` keeps advancing a case until a stage makes no progress (it is waiting on
+an analyst or an outside system). Analyst decisions, new cases and `/advance` use it; `/cases/{id}/run`
+still advances exactly one stage.
+
 ## Concurrent edits
 
 Each case document carries a `version`. `StateStore.save` runs in a Firestore transaction and refuses

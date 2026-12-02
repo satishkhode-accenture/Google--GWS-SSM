@@ -117,7 +117,7 @@ app.include_router(
     build_router(
         _store,
         authenticate=_authenticate_analyst,
-        run_case=_orchestrator.run,
+        run_case=_orchestrator.run_to_wait,
         submit_quote=_vector.submit_quote,
         post_update=WorkspaceConnector().send_chat_message,
     )
@@ -138,7 +138,7 @@ async def scan_cases(background_tasks: BackgroundTasks) -> dict[str, Any]:
     """Find new renewal cases and open them in Firestore."""
     new_ids = await _scanner.scan()
     for case_id in new_ids:
-        background_tasks.add_task(_orchestrator.run, case_id)
+        background_tasks.add_task(_orchestrator.run_to_wait, case_id)
     return {"new_cases": len(new_ids), "case_ids": new_ids}
 
 
@@ -180,7 +180,7 @@ async def advance_case(
         state.add_audit("analyst", "checkpoint_resolved", details={"by": by, "verified": identity.verified})
 
     state = await _update_case(case_id, change)
-    background_tasks.add_task(_orchestrator.run, case_id)
+    background_tasks.add_task(_orchestrator.run_to_wait, case_id)
     return {"status": "advancing", "case_id": case_id, "stage": state.stage}
 
 

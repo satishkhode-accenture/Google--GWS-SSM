@@ -689,3 +689,17 @@ async def test_a_real_case_still_waits_for_the_approval_it_is_polling(orch):
     await o._stage_approval(s)
 
     assert o._approval_tracker.check.calls == 1 and s.stage == RenewalStage.APPROVAL
+
+
+async def test_shadow_close_out_waits_until_the_agreement_has_been_confirmed(orch):
+    o, s = close_orch(orch, PROVISIONED), close_state()
+    s.shadow_mode = True
+    s.add_checkpoint(CheckpointType.AGREEMENT_REVIEW, "Review the draft", key="drafted")
+
+    await o._stage_close(s)
+    assert s.open_checkpoints(CheckpointType.CLOSE_OUT) == []
+
+    for cp in s.open_checkpoints(CheckpointType.AGREEMENT_REVIEW):
+        s.resolve_checkpoint(cp, "a@x.com", {"action": "confirm"})
+    await o._stage_close(s)
+    assert len(s.open_checkpoints(CheckpointType.CLOSE_OUT)) == 1

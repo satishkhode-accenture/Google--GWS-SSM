@@ -48,6 +48,8 @@ from gws_ssm.services.stage_automator import StageAutomator
 logger = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 3
+_MAX_STEPS = 8
+_TERMINAL = (RenewalStage.DONE, RenewalStage.ERROR)
 
 
 def _quote_rounds(state: RenewalState) -> int:
@@ -87,6 +89,24 @@ class RenewalOrchestrator:
         self._approval_tracker = ApprovalTracker()
         self._agreement_drafter = AgreementDrafter()
         self._booking_monitor = BookingMonitor()
+
+    async def run_to_wait(self, case_id: str, max_steps: int = _MAX_STEPS) -> None:
+        """Keep advancing the case until it is waiting on a person or on an outside system.
+
+        ``run`` does one stage. After an analyst answers a checkpoint the case would otherwise sit
+        idle until something called it again, so decisions and new cases use this instead. Each stage
+        returns without changing the case while it is waiting on an open checkpoint or on an outside
+        system, so it stops as soon as the stage does not change, or the case is finished;
+        ``max_steps`` bounds it.
+        """
+        for _ in range(max_steps):
+            before = await self._store.load(case_id)
+            if before is None or before.stage in _TERMINAL:
+                return
+            await self.run(case_id)
+            after = await self._store.load(case_id)
+            if after is None or after.stage in _TERMINAL or after.stage == before.stage:
+                return
 
     async def run(self, case_id: str) -> None:
         """Advance the case. If an analyst saves it mid-run, the save is refused (never overwritten)
@@ -478,6 +498,9 @@ class RenewalOrchestrator:
         The analyst still walks the close-out screen (it never posts to Chat in shadow mode); the
         checkpoint is marked ``simulated`` and provisioning is not claimed.
         """
+        if state.open_checkpoints(CheckpointType.AGREEMENT_REVIEW):
+            await self._store.save(state)
+            return  # nothing is "booked" until the agreement has been confirmed
         if not state.has_resolved(CheckpointType.CLOSE_OUT):
             close_msg = await self._sales_comms.draft_milestone_update(
                 case_id=state.case_id,
