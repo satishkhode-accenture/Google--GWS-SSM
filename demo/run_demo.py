@@ -263,6 +263,13 @@ class FakeAgreementDrafter:
         }
 
 
+class FakeApprovalTracker:
+    """A submitted quote is waiting for approval in the deal room: nothing yet, so the case waits."""
+
+    async def check(self, state):
+        return {"approved": False, "needs_nudge": False}
+
+
 class FakeComms:
     async def draft_milestone_update(self, *, case_id, milestone, context):
         await _pause()
@@ -310,6 +317,7 @@ orch._entity_resolver, orch._stage_automator = FakeResolver(), FakeAutomator()
 orch._skyvine_filler, orch._quote_builder = FakeSkyvine(), FakeQuoteBuilder()
 orch._quote_validator, orch._approval_drafter = FakeValidator(), FakeApprovalDrafter()
 orch._agreement_drafter, orch._sales_comms = FakeAgreementDrafter(), FakeComms()
+orch._approval_tracker = FakeApprovalTracker()
 
 BANNER = (
     '<div style="background:#1f3a8a;color:#fff;padding:6px 14px;font:13px system-ui;display:flex;gap:14px;'

@@ -21,3 +21,4 @@ def test_the_demo_walkthrough_passes():
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "Demo self-test passed." in done.stdout
+    assert "Traceback" not in done.stderr, done.stderr      # a case failing quietly inside a background run
