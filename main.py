@@ -16,10 +16,12 @@ import base64
 import binascii
 import logging
 from contextlib import asynccontextmanager
+from collections.abc import Callable
 from typing import Any
 
 import uvicorn
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from gws_ssm.config import get_settings
@@ -29,6 +31,7 @@ from gws_ssm.infra.firestore import StateStore
 from gws_ssm.llm import LlmOutputError
 from gws_ssm.orchestrator.renewal_orchestrator import RenewalOrchestrator
 from gws_ssm.models.checkpoint import CheckpointType
+from gws_ssm.models.renewal_state import CaseConflictError, RenewalState
 from gws_ssm.review import build_router
 from gws_ssm.services.opportunity_scanner import OpportunityScanner
 
@@ -64,6 +67,37 @@ def _get_intake() -> Any:
 
         _intake = DocumentIntakeAgent()
     return _intake
+
+
+_UPDATE_ATTEMPTS = 3
+
+
+@app.exception_handler(CaseConflictError)
+async def _case_conflict(request: Request, exc: CaseConflictError) -> JSONResponse:
+    """Safety net: any save refused as stale answers 409, never a 500."""
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "This case was changed while you were working on it. Reload it and try again."},
+    )
+
+
+async def _update_case(case_id: str, change: Callable[[RenewalState], None]) -> RenewalState:
+    """Load the case, apply ``change`` and save it, redoing all three if someone saved in between.
+
+    ``change`` must be cheap and have no side effects, because it can run more than once. Slow work
+    (reading a document, calling a model) belongs before this call, so its result is not lost to a retry.
+    """
+    for _ in range(_UPDATE_ATTEMPTS):
+        state = await _store.load(case_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+        change(state)
+        try:
+            await _store.save(state)
+            return state
+        except CaseConflictError:
+            logger.info("Case %s changed while updating it; retrying", case_id)
+    raise CaseConflictError(f"Case {case_id} kept changing")
 
 
 app.include_router(
@@ -122,15 +156,13 @@ async def advance_case(
     The review screen resolves one checkpoint at a time instead:
     POST /cases/{id}/checkpoints/{checkpoint_id}/resolve.
     """
-    state = await _store.load(case_id)
-    if state is None:
-        raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+    def change(state: RenewalState) -> None:
+        state.resolve_all_checkpoints(by=payload.analyst_email)
+        if payload.resolution:
+            state.case.metadata.update(payload.resolution)
+        state.add_audit("analyst", "checkpoint_resolved", details={"by": payload.analyst_email})
 
-    state.resolve_all_checkpoints(by=payload.analyst_email)
-    if payload.resolution:
-        state.case.metadata.update(payload.resolution)
-    state.add_audit("analyst", "checkpoint_resolved", details={"by": payload.analyst_email})
-    await _store.save(state)
+    state = await _update_case(case_id, change)
     background_tasks.add_task(_orchestrator.run, case_id)
     return {"status": "advancing", "case_id": case_id, "stage": state.stage}
 
@@ -171,15 +203,19 @@ async def ingest_document(case_id: str, payload: DocumentPayload) -> dict[str, A
             detail="The document could not be read automatically. Nothing was saved; try uploading it again.",
         ) from exc
 
-    # Uploading the same file again replaces it (its indexed text is replaced too).
-    state.case.documents = [d for d in state.case.documents if d.doc_id != doc.doc_id] + [doc]
-    if doc.doubtful_fields:
-        state.add_checkpoint(
-            CheckpointType.FIELD_REVIEW,
-            f"Review {len(doc.doubtful_fields)} doubtful field(s) in {payload.filename}",
-            key=payload.filename,
-        )
-    await _store.save(state)
+    # Reading the document took a while, so the case may have changed since it was loaded above:
+    # apply the result to a fresh copy rather than saving the old one back.
+    def attach(state: RenewalState) -> None:
+        # Uploading the same file again replaces it (its indexed text is replaced too).
+        state.case.documents = [d for d in state.case.documents if d.doc_id != doc.doc_id] + [doc]
+        if doc.doubtful_fields:
+            state.add_checkpoint(
+                CheckpointType.FIELD_REVIEW,
+                f"Review {len(doc.doubtful_fields)} doubtful field(s) in {payload.filename}",
+                key=payload.filename,
+            )
+
+    await _update_case(case_id, attach)
     return {
         "doc_type": doc.doc_type,
         "doubtful_fields": doc.doubtful_fields,

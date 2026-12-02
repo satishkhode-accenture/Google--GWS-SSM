@@ -38,6 +38,7 @@ def app(monkeypatch):
 
     spec = importlib.util.spec_from_file_location("main_under_test", ROOT / "main.py")
     main = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "main_under_test", main)   # pydantic resolves annotations through it
     spec.loader.exec_module(main)  # type: ignore[union-attr]
 
     class Store:
@@ -231,3 +232,61 @@ async def test_a_slow_audit_write_does_not_stall_other_work(AuditLogger):
     # If the 0.3s write blocked the loop, one gap between ticks would be about 0.3s instead of 0.02s.
     longest_gap = max(b - a for a, b in zip(stamps, stamps[1:]))
     assert longest_gap < 0.15, f"event loop was stalled for {longest_gap:.2f}s"
+
+
+# ── a save refused because the case changed meanwhile ────────────────────────
+
+def _rival_saves_first(app, times):
+    """The first ``times`` saves are refused, as if someone else saved the case just before."""
+    from gws_ssm.models.renewal_state import CaseConflictError
+
+    real_save, left = app.store.save, [times]
+
+    async def save(state):
+        if left[0] > 0:
+            left[0] -= 1
+            app.store.state.add_audit("rival", "saved_first")      # what the other writer stored
+            raise CaseConflictError("changed")
+        await real_save(state)
+
+    app.store.save = save
+
+
+def test_an_upload_that_loses_a_race_is_applied_to_the_fresh_case_not_dropped_or_overwriting(app):
+    app.intake.result = doc(doubtful=["end_date"])
+    _rival_saves_first(app, 1)
+
+    res = upload(app)
+
+    assert res.status_code == 200
+    assert len(app.intake.calls) == 1                           # the slow reading is not redone
+    assert [d.doc_id for d in app.store.state.case.documents] == ["order.pdf"]
+    assert [a.action for a in app.store.state.audit_trail] == ["saved_first"]    # the rival's change survived
+    assert len(app.store.state.open_checkpoints()) == 1
+
+
+def test_an_upload_that_keeps_losing_the_race_answers_409(app):
+    app.intake.result = doc()
+    _rival_saves_first(app, 99)
+
+    res = upload(app)
+
+    assert res.status_code == 409 and "changed while you were working" in res.json()["detail"]
+
+
+def test_advance_retries_on_a_fresh_copy(app):
+    app.state_cp = app.store.state.add_checkpoint("task", "Do it")
+    _rival_saves_first(app, 1)
+
+    res = app.client.post("/cases/c1/advance", json={"analyst_email": "a@x.com"})
+
+    assert res.status_code == 200
+    assert app.store.state.open_checkpoints() == []
+    assert [a.action for a in app.store.state.audit_trail] == ["saved_first", "checkpoint_resolved"]
+
+
+def test_a_stray_conflict_is_a_409_not_a_500(app):
+    app.intake.result = doc()
+    _rival_saves_first(app, 99)
+    res = app.client.post("/cases/c1/advance", json={})
+    assert res.status_code == 409

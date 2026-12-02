@@ -355,6 +355,9 @@ and an orchestrator run can no longer overwrite each other:
 - The review endpoints answer **409** ("changed while you were working — reload"); nothing is written.
 - `RenewalOrchestrator.run` reloads and starts again (up to 3 attempts) instead of recording an error.
 - The scanner skips a case someone else opened first.
+- `POST /cases/{id}/document` and `/advance` redo their change on a fresh copy (3 attempts, the slow
+  document reading is not repeated) and answer 409 if the case keeps changing. Any other stale save that
+  reaches the API also answers 409 rather than 500.
 
 **No repeated side effects.** Calls to Vector and Chat (quote submit, close-out post, opportunity,
 quote and agreement creation, Skyvine fill, Chat milestones) go through `effects.once`. When one
