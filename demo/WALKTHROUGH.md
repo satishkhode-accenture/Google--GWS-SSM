@@ -19,7 +19,7 @@
 The review page has a **Demo assistant** chat docked at the bottom right (minimise it with the − button). It
 fills in each screen for you using the values in the tables below, and the page switches to the next screen.
 
-- `run` (or the **Run step** button): do the current step. `auto` / **Run all**: do every remaining Northwind step.
+- `run` (or the **Run step** button): do the current step. `auto` / **Run all**: do every remaining step for the current account.
 - `status`, `explain`, `outbox` (what a live system would have sent), `reset`.
 - `contoso`, `adventure`, `fabrikam`: switch to the Part 2 cases.
 
@@ -44,14 +44,16 @@ appears by itself (the page refreshes); press **Refresh** if you are quick.
 The case leaves the queue. Open **what would have been sent**: it is empty, because this case is in shadow mode
 (the safe trial mode where nothing is sent anywhere).
 
-## Part 2: other kinds of work in the queue (~4 minutes)
+## Part 2: the other accounts, each run end to end (~4 minutes each, or use the chat's `auto`)
 
-- **Contoso Ltd: document the reader was unsure about.** Two extracted fields are flagged. Correct one, confirm
-  the other. Shows that low-confidence reads are never silently trusted.
-- **Adventure Works: a live quote.** Same quote screen, but this case has a Vector quote ID, so approving
-  submits it. Tick the acknowledgement, then **Approve & submit to Vector**, then open **what would have been sent**: the submit call is listed.
-- **Fabrikam Inc: close-out in a live case.** Leave **Post to the Chat space** selected, edit the message, tick the Vector box, then **Post & close the case**. The
-  post appears in the outbox, not in a real space.
+Every account now has its own full run in the chat (`contoso`, `adventure`, `fabrikam`, then `auto`).
+
+| Account | Steps | What is different |
+|---|---|---|
+| **Northwind Traders** | 8 | Shadow mode: nothing is submitted or sent. 2-year term |
+| **Contoso Ltd** | 9 | Starts with a document the reader was unsure about: correct seats to 1250, confirm the end date. Then the same 8 steps; pricing uses the corrected seats |
+| **Adventure Works** | 10 | Live case, 12-month term. The same 8 screens, plus two outside-system steps: the deal-room approval and booking and provisioning (the chat simulates them). Approving the quote **submits it to Vector**: open **what would have been sent** |
+| **Fabrikam Inc** | 10 | Live case, 24-month term, has a Chat space. Same 10 steps as Adventure Works, but the close-out is **Post & close the case**: the post appears in the outbox, not in a real space |
 
 ## If they ask
 

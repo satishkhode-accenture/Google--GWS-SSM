@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 DELAY = float(os.environ.get("DEMO_DELAY", "0.8"))     # a short pause so each step looks like work
 PORT = int(os.environ.get("DEMO_PORT", "8765"))
@@ -45,7 +46,7 @@ for _name in (
     sys.modules[f"gws_ssm.{_name}"] = MagicMock()
 
 from fastapi import FastAPI, HTTPException  # noqa: E402
-from fastapi.responses import HTMLResponse, RedirectResponse  # noqa: E402
+from fastapi.responses import HTMLResponse, RedirectResponse, Response  # noqa: E402
 
 from gws_ssm.identity import Identity  # noqa: E402
 from gws_ssm.models.case import Channel, Document, PriorContractData, RenewalCase  # noqa: E402
@@ -105,41 +106,24 @@ def seed() -> dict[str, RenewalState]:
                            key="renewal_order.pdf")
     out["2002"] = contoso
 
-    # A live-mode quote (has a Vector quote ID) with validation findings; approving "submits" to the fake.
-    adv = _case("2003", "Adventure Works", RenewalStage.QUOTE, hours=5, shadow=False,
-                opportunity_id="OPP-5521", quote_id="Q-7714")
-    adv.quote = RenewalQuote(
-        quote_id="Q-7714", opportunity_id="OPP-5521", domain=adv.case.domain,
-        start_date=date(2027, 1, 1), end_date=date(2027, 12, 31), term_months=12, billing_frequency="annual",
-        legal_entity_id="LE-310", legal_entity_name="Adventure Works Cycles Inc", billing_account_id="BA-88",
-        contact_id="C-41", total_value=103680.0,
-        lines=[QuoteLine(sku_id="GWS-BS", sku_name="Business Standard", quantity=750, list_price=14.4, discount=20.0,
-                         net_price=11.52, entitlement_id=None,
-                         ramps=[SkuRamp(year=1, quantity=750, discount=20.0, net_price=11.52, total_value=103680.0)])])
-    adv.skyvine_request_text = "Skyvine request: 750 x Google Workspace Business Standard, 12 months, 20% discount"
-    adv.add_checkpoint(CheckpointType.QUOTE_REVIEW, "Review and submit the quote in Vector. (1 validation issue)", payload={
-        "issues": [{"code": "MISSING_ENTITLEMENT", "message": "SKU GWS-BS has no entitlement attached.",
-                    "route": "cpq_bug"}],
-        "explanation": "The Business Standard line has no entitlement. Attach the existing entitlement in Vector, "
-                       "or file a CPQ bug if it is not offered.",
-        "approval_reason": "Renewal of 750 Business Standard seats for Adventure Works, 12 months, 20% discount "
-                           "as approved in Skyvine.",
-    })
+    # Live cases (not shadow mode): they start at RESEARCH like Northwind, run the whole pipeline, and also
+    # wait on outside systems (deal-room approval, booking and provisioning).
+    adv = _case("2003", "Adventure Works", RenewalStage.RESEARCH, hours=5, shadow=False)
+    adv.case.documents = [Document(
+        doc_id="order_form.pdf", doc_type="order_form", ocr_confidence=0.95,
+        extracted_fields={"customer_name": "Adventure Works", "end_date": "2026-12-31",
+                          "skus": [{"sku_id": "GWS-BS", "sku_name": "Business Standard", "quantity": 750}]})]
     out["2003"] = adv
 
-    # A provisioned live case waiting for the close-out update.
-    fab = _case("2004", "Fabrikam Inc", RenewalStage.CLOSE, hours=1, shadow=False, opportunity_id="OPP-4410",
-                quote_id="Q-6602", chat_space_id="spaces/FABRIKAM", skyvine_request_id="SV-3391")
-    fab.agreement_draft_id, fab.booking_order_id, fab.provisioning_ok = "AGR-9013", "ORD-55120", True
-    fab.quote = RenewalQuote(quote_id="Q-6602", opportunity_id="OPP-4410", domain=fab.case.domain,
-                             term_months=24, total_value=138240.0)
-    fab.add_checkpoint(CheckpointType.CLOSE_OUT, "Post close-out update and close the Vector case.", payload={
-        "draft_message": "Provisioning is complete: 500 Business Standard licences are live on fabrikam.example.com.\n"
-                         "Quote Q-6602, order ORD-55120. Thanks all."})
+    fab = _case("2004", "Fabrikam Inc", RenewalStage.RESEARCH, hours=1, shadow=False, chat_space_id="spaces/FABRIKAM")
+    fab.case.documents = [Document(
+        doc_id="order_form.pdf", doc_type="order_form", ocr_confidence=0.94,
+        extracted_fields={"customer_name": "Fabrikam Inc", "end_date": "2026-12-31",
+                          "skus": [{"sku_id": "GWS-BS", "sku_name": "Business Standard", "quantity": 500}]})]
     out["2004"] = fab
 
     # Adding a checkpoint stamps "now"; set how long each has been waiting (the queue shows oldest first).
-    for cid, hours in {"2002": 26, "2003": 5, "2004": 1}.items():
+    for cid, hours in {"2002": 26}.items():
         out[cid].updated_at = _now() - timedelta(hours=hours)
     return out
 
@@ -176,6 +160,25 @@ PROFILES = {
              "contact_name": "Dana Cruz", "billing_account_id": "BA-21", "ppid": "PP-11", "close_date": "2025-03-28"},
             {"legal_entity_id": "LE-420", "legal_entity_name": "Contoso Europe SARL", "contact_id": "C-12",
              "contact_name": "Luc Moreau", "billing_account_id": "BA-22", "ppid": "PP-12", "close_date": "2024-09-14"}]),
+    "Adventure": dict(
+        contract=(datetime(2026, 1, 1), datetime(2026, 12, 31)), conflicts=[
+            "contract_end: Admin says 2026-12-31, Oreo says 2027-01-10"], margin=0.0,
+        question="Two legal entities closed deals with Adventure Works in the last 24 months. Which one is this renewal for?",
+        candidates=[
+            {"legal_entity_id": "LE-310", "legal_entity_name": "Adventure Works Cycles Inc", "contact_id": "C-41",
+             "contact_name": "Priya Nair", "billing_account_id": "BA-88", "ppid": "PP-31", "close_date": "2025-12-12"},
+            {"legal_entity_id": "LE-320", "legal_entity_name": "Adventure Works Europe BV", "contact_id": "C-42",
+             "contact_name": "Jan de Vries", "billing_account_id": "BA-89", "ppid": "PP-32", "close_date": "2025-02-20"}]),
+    "Fabrikam": dict(
+        contract=(datetime(2025, 1, 1), datetime(2026, 12, 31)), conflicts=[
+            "contract_end: Admin says 2026-12-31, Oreo says 2027-01-31",
+            "partner_margin: Oreo says 5%, Cloud Orders Reporting says 8%."], margin=5.0,
+        question="Two legal entities closed deals with Fabrikam in the last 24 months. Which one is this renewal for?",
+        candidates=[
+            {"legal_entity_id": "LE-510", "legal_entity_name": "Fabrikam Inc", "contact_id": "C-51",
+             "contact_name": "Elena Petrova", "billing_account_id": "BA-31", "ppid": "PP-51", "close_date": "2025-01-15"},
+            {"legal_entity_id": "LE-520", "legal_entity_name": "Fabrikam Asia Pte Ltd", "contact_id": "C-52",
+             "contact_name": "Wei Tan", "billing_account_id": "BA-32", "ppid": "PP-52", "close_date": "2024-10-03"}]),
 }
 
 
@@ -220,6 +223,11 @@ class FakeSkyvine:
         return {"text": f"Skyvine request for {state.case.customer_name}: {lines}.", "request_id": None}
 
 
+LIVE_QUOTE_IDS = {"2003": "Q-7714", "2004": "Q-6602"}          # live cases get a Vector quote ID
+MISSING_ENTITLEMENT = {"2003": {"GWS-BS"}}                    # default: Business Plus has none
+_DEFAULT_MISSING = {"GWS-BP"}
+
+
 class FakeQuoteBuilder:
     async def build(self, *, case_id, opportunity_id, domain, baseline, entity_resolution, approved_skus, shadow_mode):
         await _pause()
@@ -237,8 +245,10 @@ class FakeQuoteBuilder:
             lines.append(QuoteLine(
                 sku_id=s["sku_id"], sku_name=s["sku_name"], quantity=s["quantity"], list_price=s["list_price"],
                 discount=disc[0], net_price=ramps[0].net_price,
-                entitlement_id=None if s["sku_id"] == "GWS-BP" else "ENT-" + s["sku_id"], ramps=ramps))
+                entitlement_id=None if s["sku_id"] in MISSING_ENTITLEMENT.get(case_id, _DEFAULT_MISSING) else "ENT-" + s["sku_id"],
+                ramps=ramps))
         return RenewalQuote(
+            quote_id=None if shadow_mode else LIVE_QUOTE_IDS.get(case_id),
             opportunity_id=opportunity_id, domain=domain, term_months=term, billing_frequency="annual",
             start_date=date(2027, 1, 1), end_date=date(2027 + term // 12 - 1, 12, 31),
             legal_entity_id=entity_resolution.get("legal_entity_id"),
@@ -271,7 +281,7 @@ class FakeAgreementDrafter:
     async def draft(self, *, case_id, quote_id, domain, channel, bill_to, ship_to, signer_id, term_months, shadow_mode):
         await _pause()
         return {
-            "status": "drafted", "agreement_id": "SHADOW-AGR-ID",
+            "status": "drafted", "agreement_id": "SHADOW-AGR-ID" if shadow_mode else "AGR-" + case_id,
             "cover_note": f"Hi Maria,\n\nPlease review the attached {term_months}-month renewal agreement for "
                           f"{domain}. Next step: confirm the draft with the customer and tell us when it is agreed.\n\n"
                           "Thanks,\nSSM Renewals",
@@ -305,8 +315,22 @@ class FakeBookingMonitor:
 class FakeComms:
     async def draft_milestone_update(self, *, case_id, milestone, context):
         await _pause()
-        return (f"Provisioning is complete for {context.get('domain')}. Licences are live and the renewal is closed "
+        d = context.get("domain")
+        early = {"pricing_pending": f"Renewal for {d}: we need the year-by-year pricing confirmed with you.",
+                 "quote_pending": f"Renewal for {d}: the quote is built and is with the analyst for review.",
+                 "provisioned": f"Provisioning is complete for {d}. Licences are live."}
+        if milestone in early:
+            return early[milestone]
+        return (f"Provisioning is complete for {d}. Licences are live and the renewal is closed "
                 "out. Thank you all.")
+
+
+class FakeWorkspace:
+    """Milestone updates a live case would post to its Chat space. Dropped: the outbox shows only the calls the
+    demo walks you through (quote submit, close-out post), so it stays empty until you reach them."""
+
+    async def send_chat_message(self, space, text):
+        return None
 
 
 class Store:
@@ -343,7 +367,7 @@ async def demo_user() -> Identity:
 
 store = Store()
 orch = RenewalOrchestrator.__new__(RenewalOrchestrator)
-orch._store, orch._workspace = store, MagicMock()
+orch._store, orch._workspace = store, FakeWorkspace()
 orch._contract_fetcher, orch._reconciliation = FakeFetcher(), FakeReconciliation()
 orch._entity_resolver, orch._stage_automator = FakeResolver(), FakeAutomator()
 orch._skyvine_filler, orch._quote_builder = FakeSkyvine(), FakeQuoteBuilder()
@@ -476,52 +500,110 @@ STEPS: list[dict] = [
          does="mark the update as posted by you and tick that the case is closed in Vector.",
          then="Case closed. It has left the queue.",
          decision={"post_method": "manual", "vector_case_closed": True}),
-    # ── Adventure Works: a live case, so it also waits on outside systems ──
-    dict(id="a1", group="adventure", n=1, case="2003", customer="Adventure Works", type="quote_review",
-         title="Review and submit the quote", outbox=True,
-         before="This case is live: it has a Vector quote ID, so approving submits the quote. It has one validation finding.",
-         does="acknowledge the finding and approve and submit.",
-         then="Quote Q-7714 submitted (to the stand-in; see the call below). The case now waits for the deal-room approval.",
-         decision={"action": "approve", "acknowledged_issues": True,
-                   "approval_reason": "Renewal of 750 seats, 12 months, 20% discount."}),
-    dict(id="a2", group="adventure", n=2, case="2003", customer="Adventure Works", kind="event", event="approval",
-         when_stage="approval", title="Deal-room approval (outside system)",
-         before="Nothing for the analyst to do: approvers sign off in the deal room. The system polls and nudges them.",
-         does="simulate the approvers signing off.",
-         then="Approval received. The case moves on to the agreement and needs its parties.", decision={}),
-    dict(id="a3", group="adventure", n=3, case="2003", customer="Adventure Works", type="agreement_review", key="parties_needed",
-         title="Who is the agreement with?",
-         before="Nothing is drafted with empty parties.",
-         does="enter bill-to LE-310 / BA-88, ship-to LE-310 and signer C-41 (from the quote).",
-         then="Agreement created in Vector (stand-in) with a cover note for sales.",
-         decision={"bill_to": {"legal_entity_id": "LE-310", "billing_account_id": "BA-88"},
-                   "ship_to": {"legal_entity_id": "LE-310"}, "signer_id": "C-41"}),
-    dict(id="a4", group="adventure", n=4, case="2003", customer="Adventure Works", type="agreement_review", key="drafted",
-         title="Review the agreement draft",
-         before="Confirm the draft was agreed with the customer, or send it back.",
-         does=f"confirm the draft with {MARIA}, by email.",
-         then="Draft confirmed. Now the order has to be booked and provisioned by the other systems.",
-         decision={"action": "confirm", "confirmed": True, "confirmed_with": MARIA, "method": "email"}),
-    dict(id="a5", group="adventure", n=5, case="2003", customer="Adventure Works", kind="event", event="provisioning",
-         when_stage="close", title="Booking and provisioning (outside system)",
-         before="Nothing for the analyst to do: the booking monitor watches for the order and the licences going live.",
-         does="simulate the booking and provisioning completing.",
-         then="Provisioning confirmed (order ORD-2003). The close-out update is drafted for you.", decision={}),
-    dict(id="a6", group="adventure", n=6, case="2003", customer="Adventure Works", type="close_out", title="Close out",
-         before="The drafted update to sales. The case closes only when you say Vector is closed.",
-         does="mark the update as posted by you and tick that the case is closed in Vector.",
-         then="Case closed. It has left the queue.",
-         decision={"post_method": "manual", "vector_case_closed": True}),
-    # ── Fabrikam Inc: already provisioned, so only the close-out is left ──
-    dict(id="f1", group="fabrikam", n=1, case="2004", customer="Fabrikam", type="close_out",
-         title="Close out (post to Chat)", outbox=True,
-         before="This live case is already provisioned (order ORD-55120), so close-out is the only screen left. The update "
-                "can be posted straight to the Chat space of the case.",
-         does="post the update to the Chat space and tick that Vector is closed.",
-         then="Posted (to the stand-in; see below) and the case is closed.",
-         decision={"post_method": "chat", "vector_case_closed": True,
-                   "message": "Provisioning is complete for fabrikam.example.com. Licences are live."}),
+    # ── Adventure Works and Fabrikam: live cases, full pipeline plus two outside-system waits (built below) ──
 ]
+
+
+def live_steps(group, prefix, case, customer, *, cfg) -> list[dict]:
+    """The full run of a live case: the analyst screens plus the deal-room approval and provisioning events."""
+    sk = cfg["skus"]
+
+    def pid(n):
+        return f"{prefix}{n}"
+
+    return [
+        dict(id=pid(1), group=group, n=1, case=case, customer=customer, type="baseline_conflicts",
+             title="Confirm the renewal baseline",
+             before=cfg["baseline_before"], does=cfg["baseline_does"],
+             then="Baseline confirmed. The system now asks for the year-by-year pricing agreed with sales.",
+             decision={"baseline": cfg["baseline"]}),
+        dict(id=pid(2), group=group, n=2, case=case, customer=customer, type="pricing_confirm",
+             title="Confirm pricing with the sales specialist",
+             before=f"{cfg['term']} needs a discount for each contract year, agreed with sales. Who confirmed it, and how, is recorded.",
+             does=f"enter {cfg['pricing_text']}, confirmed with {MARIA} by chat.",
+             then="Pricing confirmed. The agent now looks for the legal entity and found two it cannot choose between.",
+             decision={"confirmed": True, "confirmed_with": MARIA, "method": "chat",
+                       "skus": [{**k["sku"], "discounts": k["discounts"]} for k in sk]}),
+        dict(id=pid(3), group=group, n=3, case=case, customer=customer, type="entity_choice",
+             title="Choose the legal entity and contact",
+             before=cfg["entity_before"], does=cfg["entity_does"],
+             then="Entity saved. The Vector opportunity is created and the case asks for Skyvine-approved pricing.",
+             decision={"candidate_index": 0}),
+        dict(id=pid(4), group=group, n=4, case=case, customer=customer, type="skyvine_pricing",
+             title="Skyvine-approved pricing",
+             before="The rows are pre-filled from the order form and the pricing you just confirmed.",
+             does=f"enter list price {cfg['list_text']}, the confirmed discounts and approval reference {cfg['ref']}.",
+             then="Pricing saved. The quote is built in Vector and checked; it has a validation finding to look at.",
+             decision={"approval_ref": cfg["ref"], "skus": [{**k["sku"], "list_price": k["list"],
+                                                             "year_discounts": k["discounts"]} for k in sk]}),
+        dict(id=pid(5), group=group, n=5, case=case, customer=customer, type="quote_review", outbox=True,
+             title="Review and submit the quote",
+             before="This case is live: the quote exists in Vector, so approving submits it. One SKU has no entitlement, "
+                    "so you must acknowledge the finding first.",
+             does="acknowledge the finding and approve and submit, keeping the drafted approval reason.",
+             then=f"Quote {cfg['quote_id']} submitted (to the stand-in; see the call below). The case now waits for the deal-room approval.",
+             decision={"action": "approve", "acknowledged_issues": True, "approval_reason": "@proposed"}),
+        dict(id=pid(6), group=group, n=6, case=case, customer=customer, kind="event", event="approval",
+             when_stage="approval", title="Deal-room approval (outside system)",
+             before="Nothing for the analyst to do: approvers sign off in the deal room. The system polls and nudges them.",
+             does="simulate the approvers signing off.",
+             then="Approval received. The case moves on to the agreement and needs its parties.", decision={}),
+        dict(id=pid(7), group=group, n=7, case=case, customer=customer, type="agreement_review", key="parties_needed",
+             title="Who is the agreement with?",
+             before="Nothing is drafted with empty parties.", does=cfg["parties_does"],
+             then="Agreement created in Vector (stand-in) with a cover note for sales.", decision=cfg["parties"]),
+        dict(id=pid(8), group=group, n=8, case=case, customer=customer, type="agreement_review", key="drafted",
+             title="Review the agreement draft",
+             before="Confirm the draft was agreed with the customer, or send it back.",
+             does=f"confirm the draft with {MARIA}, by email.",
+             then="Draft confirmed. Now the order has to be booked and provisioned by the other systems.",
+             decision={"action": "confirm", "confirmed": True, "confirmed_with": MARIA, "method": "email"}),
+        dict(id=pid(9), group=group, n=9, case=case, customer=customer, kind="event", event="provisioning",
+             when_stage="close", title="Booking and provisioning (outside system)",
+             before="Nothing for the analyst to do: the booking monitor watches for the order and the licences going live.",
+             does="simulate the booking and provisioning completing.",
+             then=f"Provisioning confirmed (order ORD-{case}). The close-out update is drafted for you.", decision={}),
+        dict(id=pid(10), group=group, n=10, case=case, customer=customer, type="close_out", outbox=cfg["chat_close"],
+             title="Close out" + (" (post to Chat)" if cfg["chat_close"] else ""),
+             before=cfg["close_before"], does=cfg["close_does"], then=cfg["close_then"], decision=cfg["close"]),
+    ]
+
+
+_ADV_SKU = {"sku_id": "GWS-BS", "sku_name": "Business Standard", "quantity": 750}
+_FAB_SKU = {"sku_id": "GWS-BS", "sku_name": "Business Standard", "quantity": 500}
+STEPS += live_steps("adventure", "a", "2003", "Adventure Works", cfg=dict(
+    term="A 12-month term", quote_id="Q-7714", ref="SV-5521", list_text="14.40", chat_close=False,
+    skus=[dict(sku=_ADV_SKU, discounts=[20], list=14.4)],
+    pricing_text="20% for Business Standard (750 seats)",
+    baseline={"contract_end": "2026-12-31", "partner_margin": 0.0},
+    baseline_before="Google Admin says the contract ends 2026-12-31, Oreo says 2027-01-10. The order form agrees with Admin.",
+    baseline_does="choose 2026-12-31 (Admin) and confirm the baseline.",
+    entity_before="Adventure Works Cycles Inc (US) and Adventure Works Europe BV both appear on past deals. The agent will not guess.",
+    entity_does="pick Adventure Works Cycles Inc (contact Priya Nair).",
+    parties_does="enter bill-to LE-310 / BA-88, ship-to LE-310 and signer C-41.",
+    parties={"bill_to": {"legal_entity_id": "LE-310", "billing_account_id": "BA-88"},
+             "ship_to": {"legal_entity_id": "LE-310"}, "signer_id": "C-41"},
+    close_before="The drafted update to sales. The case closes only when you say Vector is closed.",
+    close_does="mark the update as posted by you and tick that the case is closed in Vector.",
+    close_then="Case closed. It has left the queue.",
+    close={"post_method": "manual", "vector_case_closed": True}))
+STEPS += live_steps("fabrikam", "f", "2004", "Fabrikam", cfg=dict(
+    term="A 24-month term", quote_id="Q-6602", ref="SV-6602", list_text="14.40", chat_close=True,
+    skus=[dict(sku=_FAB_SKU, discounts=[10, 12], list=14.4)],
+    pricing_text="10% / 12% for Business Standard (500 seats)",
+    baseline={"contract_end": "2026-12-31", "partner_margin": 5.0},
+    baseline_before="Admin and Oreo disagree on the end date, and Oreo and Cloud Orders Reporting disagree on the partner margin.",
+    baseline_does="choose 2026-12-31 (Admin) and 5% (Oreo), then confirm the baseline.",
+    entity_before="Fabrikam Inc and Fabrikam Asia Pte Ltd both appear on past deals. The agent will not guess.",
+    entity_does="pick Fabrikam Inc (contact Elena Petrova).",
+    parties_does="enter bill-to LE-510 / BA-31, ship-to LE-510 and signer C-51.",
+    parties={"bill_to": {"legal_entity_id": "LE-510", "billing_account_id": "BA-31"},
+             "ship_to": {"legal_entity_id": "LE-510"}, "signer_id": "C-51"},
+    close_before="This case has a Chat space, so the update can be posted straight to it.",
+    close_does="post the update to the Chat space and tick that Vector is closed.",
+    close_then="Posted (to the stand-in; see below) and the case is closed.",
+    close={"post_method": "chat", "vector_case_closed": True,
+           "message": "Provisioning is complete for fabrikam.example.com. Licences are live."}))
 
 
 def step_open(step: dict) -> bool:
@@ -571,6 +653,20 @@ async def steps() -> dict:
     return {"steps": STEPS}
 
 
+@app.get("/demo/agreement/{case_id}.pdf", include_in_schema=False)
+async def agreement_pdf(case_id: str) -> Response:
+    """The agreement draft as a PDF the analyst can download and send to the customer."""
+    from agreement_pdf import render
+
+    s = STATES.get(case_id)
+    cp = next((c for c in reversed(s.checkpoints) if c.type == CheckpointType.AGREEMENT_REVIEW and c.key == "drafted"), None) if s else None
+    if s is None or cp is None:
+        raise HTTPException(404, "No agreement draft exists for this case yet")
+    name = f"renewal-agreement-draft-{s.case.domain.split('.')[0]}.pdf"
+    return Response(render(s, cp.payload), media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @app.get("/demo/next/{group}", include_in_schema=False)
 async def next_for(group: str) -> dict:
     st = next_step(group)
@@ -593,7 +689,10 @@ async def reset_state() -> None:
     OUTBOX.clear()
     EVENTS.clear()
     await orch.run_to_wait(HERO)    # builds the Northwind baseline, then asks for pricing confirmation
-    STATES[HERO].updated_at = _now() - timedelta(hours=30)   # the oldest, so it is first in the queue
+    for cid in ("2003", "2004"):    # the live cases start the same way: baseline, then pricing confirmation
+        await orch.run_to_wait(cid)
+    for cid, hours in {HERO: 30, "2002": 26, "2003": 5, "2004": 1}.items():   # the queue shows oldest first
+        STATES[cid].updated_at = _now() - timedelta(hours=hours)
 
 
 @app.get("/demo/reset", include_in_schema=False)

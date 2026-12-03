@@ -166,7 +166,7 @@
         const step = await current(); announced = null;
         if (!step) say("sys", "Nothing waiting here."); else say("sys", `Waiting on step ${step.n}: ${step.title}. Type 'run' and I will do it.`);
       } else if (/^(explain|why|what|help|\?)/.test(t)) {
-        announced = null; say("sys", "Commands: run (do the current step), auto (do all remaining Northwind steps), status, explain, outbox, reset, and the case names northwind, contoso, adventure, fabrikam.");
+        announced = null; say("sys", "Commands: run (do the current step), auto (do all remaining steps for the current account), status, explain, outbox, reset, and the case names northwind, contoso, adventure, fabrikam.");
       } else if (/^(outbox|sent|what was sent)/.test(t)) {
         await showOutbox();
       } else if (/^reset|^restart/.test(t)) {
@@ -196,5 +196,22 @@
     say("sys", "Hi. I will walk the Northwind Traders renewal through its review screens. The screens are on the left; I fill each one in and you watch the next appear. Type 'run' (or press the button) for each step, or 'auto' to run them all.");
     await announce();
   })();
+})();
+</script>
+<script>
+// Adds "Download the draft (PDF)" under the cover note on the agreement draft screen.
+(function () {
+  function add() {
+    const m = /^#case=(.+)$/.exec(location.hash); if (!m) return;
+    const h = Array.from(document.querySelectorAll("h3")).find((x) => x.textContent === "Cover note for the sales specialist");
+    if (!h || h.parentElement.querySelector(".dpdf")) return;
+    const a = document.createElement("a");
+    a.className = "dpdf"; a.textContent = "⬇ Download the renewal agreement draft (PDF)";
+    a.href = "/demo/agreement/" + m[1] + ".pdf"; a.setAttribute("download", "");
+    a.style.cssText = "display:inline-block;margin:8px 0 12px;padding:8px 14px;border-radius:6px;background:#1f3a8a;color:#fff;text-decoration:none;font:600 14px system-ui";
+    h.parentElement.insertBefore(a, h);
+  }
+  new MutationObserver(add).observe(document.body, { childList: true, subtree: true });
+  add();
 })();
 </script>

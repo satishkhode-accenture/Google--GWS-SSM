@@ -40,6 +40,19 @@ def main() -> None:
             assert got == sorted(types), f"case {cid}: expected {sorted(types)}, found {got}"
             print(f"  ok  {cid}: waiting on {', '.join(got) or 'nothing (case finished)'}")
 
+        def check_pdf(cid, customer):
+            import io
+
+            from pypdf import PdfReader
+
+            r = c.get(f"/demo/agreement/{cid}.pdf")
+            assert r.status_code == 200 and r.headers["content-type"] == "application/pdf", r.text[:200]
+            assert "attachment" in r.headers["content-disposition"] and r.content.startswith(b"%PDF")
+            text = " ".join(pg.extract_text() for pg in PdfReader(io.BytesIO(r.content)).pages)
+            for needle in (customer, "Renewal Agreement", "Bill-to", "Business Standard", "Signatures"):
+                assert needle in text, f"{cid}: {needle!r} missing from the PDF"
+            print(f"  ok  {cid}: agreement draft PDF downloads ({len(r.content)} bytes) and reads back")
+
         assert c.get("/review/whoami").json() == {"email": run_demo.ANALYST, "verified": True}
         page = c.get("/review").text
         assert "DEMO" in page and "Analyst review queue" in page
@@ -84,22 +97,6 @@ def main() -> None:
         assert r.status_code == 200 and r.json()["remaining_doubtful"] == [], r.text
         print("  ok  2002: both doubtful fields reviewed")
 
-        print("Adventure Works (live quote with a validation finding):")
-        resolve("2003", "quote_review", {"action": "approve", "acknowledged_issues": True,
-                                         "approval_reason": "Renewal of 750 seats, 12 months, 20% discount."})
-        sent = [o for o in run_demo.OUTBOX if o["to"] == "Vector"]
-        assert len(sent) == 1 and sent[0]["quote_id"] == "Q-7714", run_demo.OUTBOX
-        assert run_demo.STATES["2003"].stage == "approval", run_demo.STATES["2003"].stage   # waiting on approval, not failed
-        print("  ok  2003: quote Q-7714 'submitted' to the fake Vector; the case now waits for approval")
-
-        print("Fabrikam Inc (close-out update):")
-        resolve("2004", "close_out", {"post_method": "chat", "vector_case_closed": True,
-                                      "message": "Provisioning is complete for fabrikam.example.com."})
-        posted = [o for o in run_demo.OUTBOX if o["to"] == "Google Chat"]
-        assert len(posted) == 1 and posted[0]["space"] == "spaces/FABRIKAM", run_demo.OUTBOX
-        assert run_demo.STATES["2004"].stage == "done", run_demo.STATES["2004"].stage
-        print("  ok  2004: update 'posted' to the fake Chat space; the case is done")
-
         assert c.get("/demo/reset", follow_redirects=False).status_code in (302, 307)
         assert open_types("2001") == ["baseline_conflicts", "pricing_confirm"] and run_demo.OUTBOX == []
         print("  ok  reset puts the demo back to the start")
@@ -119,6 +116,8 @@ def main() -> None:
                 else:
                     cp = next(x for x in item(s["case"])["checkpoints"]
                               if x["type"] == s["type"] and (not s.get("key") or x.get("key") == s["key"]))
+                    if s.get("key") == "drafted":
+                        check_pdf(s["case"], s["customer"])
                     decision = dict(s["decision"])
                     if decision.get("approval_reason") == "@proposed":
                         decision["approval_reason"] = cp["payload"]["approval_reason"]
@@ -129,6 +128,11 @@ def main() -> None:
             assert str(run_demo.STATES[case].stage) == final and item(case) is None, (
                 f"{group}: stopped at {run_demo.STATES[case].stage}, open: {open_types(case)}")
             print(f"  ok  {group}: {sum(1 for x in ran if steps[x]['group'] == group)} steps, case finished")
+        sent = [o for o in run_demo.OUTBOX if o["to"] == "Vector"]
+        assert sorted(o["quote_id"] for o in sent) == ["Q-6602", "Q-7714"], run_demo.OUTBOX
+        posted = [o for o in run_demo.OUTBOX if o["to"] == "Google Chat" and o["space"] == "spaces/FABRIKAM"]
+        assert len(posted) == 1 and "Licences are live" in posted[0]["text"], run_demo.OUTBOX
+        print(f"  ok  outbox: {len(sent)} quotes submitted to the fake Vector, {len(posted)} Chat posts for Fabrikam")
         assert sorted(ran) == sorted(steps), f"steps never reached: {sorted(set(steps) - set(ran))}"
         c.get("/demo/reset")
     print("\nDemo self-test passed.")
