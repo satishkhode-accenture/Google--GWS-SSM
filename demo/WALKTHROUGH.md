@@ -14,6 +14,17 @@
   leaves this laptop. The screens, the decision rules and the logic that moves a case along are the real ones.
 - The blue banner says so on every screen. "What would have been sent" shows the calls a live system would make.
 
+## Driving the demo from the chat panel
+
+The review page has a **Demo assistant** chat docked at the bottom right (minimise it with the − button). It
+fills in each screen for you using the values in the tables below, and the page switches to the next screen.
+
+- `run` (or the **Run step** button): do the current step. `auto` / **Run all**: do every remaining Northwind step.
+- `status`, `explain`, `outbox` (what a live system would have sent), `reset`.
+- `contoso`, `adventure`, `fabrikam`: switch to the Part 2 cases.
+
+The chat is scripted (no AI call). It sends the same decisions as the clicks below, through the same API.
+
 ## Part 1: one renewal from start to finish (Northwind Traders, ~8 minutes)
 
 The queue lists the longest-waiting case first. Click **Northwind Traders**. After each step the next screen

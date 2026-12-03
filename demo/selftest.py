@@ -103,6 +103,34 @@ def main() -> None:
         assert c.get("/demo/reset", follow_redirects=False).status_code in (302, 307)
         assert open_types("2001") == ["baseline_conflicts", "pricing_confirm"] and run_demo.OUTBOX == []
         print("  ok  reset puts the demo back to the start")
+
+        print("Chat assistant script (follows /demo/next exactly as the chat panel does):")
+        assert "dchat" in c.get("/review").text, "chat panel missing from the review page"
+        steps = {s["id"]: s for s in c.get("/demo/steps").json()["steps"]}
+        ran = []
+        for group, case, final in (("main", "2001", "done"), ("contoso", "2002", "done"),
+                                   ("adventure", "2003", "done"), ("fabrikam", "2004", "done")):
+            while (sid := c.get(f"/demo/next/{group}").json()["step"]):
+                s = steps[sid]
+                if s.get("kind") == "event":
+                    r = c.post(f"/demo/event/{s['case']}/{s['event']}")
+                elif s.get("kind") == "doc":
+                    r = c.post(f"/cases/{s['case']}/documents/review", json=s["decision"])
+                else:
+                    cp = next(x for x in item(s["case"])["checkpoints"]
+                              if x["type"] == s["type"] and (not s.get("key") or x.get("key") == s["key"]))
+                    decision = dict(s["decision"])
+                    if decision.get("approval_reason") == "@proposed":
+                        decision["approval_reason"] = cp["payload"]["approval_reason"]
+                    r = c.post(f"/cases/{s['case']}/checkpoints/{cp['id']}/resolve", json={"decision": decision})
+                assert r.status_code == 200, f"step {sid} ({s['title']}): {r.status_code} {r.text}"
+                assert sid not in ran, f"step {sid} did not move the case on"
+                ran.append(sid)
+            assert str(run_demo.STATES[case].stage) == final and item(case) is None, (
+                f"{group}: stopped at {run_demo.STATES[case].stage}, open: {open_types(case)}")
+            print(f"  ok  {group}: {sum(1 for x in ran if steps[x]['group'] == group)} steps, case finished")
+        assert sorted(ran) == sorted(steps), f"steps never reached: {sorted(set(steps) - set(ran))}"
+        c.get("/demo/reset")
     print("\nDemo self-test passed.")
 
 

@@ -1,0 +1,201 @@
+<!-- Demo chat: injected at the end of the review page by demo/run_demo.py. Docked bottom right. -->
+<style>
+  #dchat { --c-bg:#fff; --c-ink:#1b2330; --c-muted:#5d6879; --c-line:#dfe3ea; --c-accent:#1f4fd8; --c-accent-ink:#fff;
+    --c-sys:#eef2f7; --c-you:#e8eefc; --c-ok:#137a43;
+    position: fixed; right: 16px; bottom: 16px; z-index: 50; width: min(390px, calc(100vw - 32px));
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--c-ink); }
+  @media (prefers-color-scheme: dark) {
+    #dchat { --c-bg:#171e28; --c-ink:#e8edf4; --c-muted:#9aa6b8; --c-line:#2a3442; --c-accent:#6c93ff; --c-accent-ink:#0b1220;
+      --c-sys:#1e2733; --c-you:#1d2a47; --c-ok:#5fd08f; }
+  }
+  #dchat .box { background: var(--c-bg); border: 1px solid var(--c-line); border-radius: 14px; overflow: hidden;
+    box-shadow: 0 10px 30px rgba(0,0,0,.22); display: flex; flex-direction: column; height: min(450px, 62vh); }
+  #dchat.min .box { height: auto; }
+  #dchat.min .log, #dchat.min .chips, #dchat.min form { display: none; }
+  #dchat .top { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: var(--c-accent); color: var(--c-accent-ink); }
+  #dchat .top b { flex: 1; font-size: 14px; }
+  #dchat .top small { opacity: .85; }
+  #dchat .top button { all: unset; cursor: pointer; padding: 2px 8px; border-radius: 6px; font-size: 18px; line-height: 1; }
+  #dchat .top button:hover, #dchat .top button:focus-visible { background: rgba(255,255,255,.22); outline: none; }
+  #dchat .log { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  #dchat .m { max-width: 92%; padding: 8px 11px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #dchat .m.sys { background: var(--c-sys); align-self: flex-start; border-bottom-left-radius: 4px; }
+  #dchat .m.you { background: var(--c-you); align-self: flex-end; border-bottom-right-radius: 4px; }
+  #dchat .m.ok { background: var(--c-sys); border-left: 3px solid var(--c-ok); align-self: flex-start; }
+  #dchat .m .tag { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--c-muted); margin-bottom: 2px; }
+  #dchat .m.busy { color: var(--c-muted); font-style: italic; }
+  #dchat .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px 0; }
+  #dchat .chips button, #dchat form button { font: inherit; cursor: pointer; border-radius: 999px; border: 1px solid var(--c-line);
+    background: var(--c-bg); color: var(--c-ink); padding: 4px 11px; }
+  #dchat .chips button.go { background: var(--c-accent); color: var(--c-accent-ink); border-color: var(--c-accent); font-weight: 600; }
+  #dchat .chips button:hover { border-color: var(--c-accent); }
+  #dchat .chips button:disabled, #dchat form button:disabled { opacity: .45; cursor: default; }
+  #dchat form { display: flex; gap: 6px; padding: 8px 12px 12px; }
+  #dchat input { flex: 1; min-width: 0; font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--c-line);
+    background: var(--c-bg); color: var(--c-ink); }
+  #dchat form button { border-radius: 8px; background: var(--c-accent); color: var(--c-accent-ink); border-color: var(--c-accent); font-weight: 600; }
+  #dchat button:focus-visible, #dchat input:focus-visible { outline: 3px solid var(--c-accent); outline-offset: 1px; }
+  body.dchat-open { padding-bottom: 470px; }
+</style>
+<div id="dchat" role="complementary" aria-label="Demo assistant">
+  <div class="box">
+    <div class="top"><b>Demo assistant <small>(scripted)</small></b>
+      <button type="button" id="dchat-min" aria-label="Minimise chat" title="Minimise">&minus;</button></div>
+    <div class="log" id="dchat-log" role="log" aria-live="polite"></div>
+    <div class="chips" id="dchat-chips"></div>
+    <form id="dchat-form" autocomplete="off">
+      <input id="dchat-in" type="text" placeholder="Type: run, auto, status, outbox, reset…" aria-label="Message">
+      <button type="submit">Send</button>
+    </form>
+  </div>
+</div>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const log = $("dchat-log"), chips = $("dchat-chips"), root = $("dchat");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let STEPS = [], busy = false, announced = null;
+
+  function say(kind, text, tag) {
+    const d = document.createElement("div");
+    d.className = "m " + kind;
+    if (tag) { const t = document.createElement("span"); t.className = "tag"; t.textContent = tag; d.append(t); }
+    d.append(document.createTextNode(text));
+    log.append(d); log.scrollTop = log.scrollHeight;
+    return d;
+  }
+  async function jget(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ": " + r.status); return r.json(); }
+
+  // ---- where is the demo? ----
+  async function queue() { return (await jget("/review/queue")).items; }
+  // The server knows which step each case is waiting on.
+  async function current() {
+    const id = (await jget("/demo/next/" + group)).step;
+    return STEPS.find((s) => s.id === id) || null;
+  }
+  let group = "main";
+  const NAMES = { main: "Northwind Traders", contoso: "Contoso Ltd", adventure: "Adventure Works", fabrikam: "Fabrikam Inc" };
+
+  // ---- the page behind the chat ----
+  async function showCase(step) {
+    const refresh = document.getElementById("refresh");
+    if (refresh) { refresh.click(); await sleep(700); }
+    const btn = [...document.querySelectorAll("button.case")].find((b) => b.textContent.includes(step.customer));
+    if (btn && btn.getAttribute("aria-current") !== "true") btn.click();
+  }
+
+  // ---- doing a step ----
+  async function execute(step) {
+    if (step.kind === "event") {
+      const r = await fetch(`/demo/event/${step.case}/${step.event}`, { method: "POST" });
+      if (!r.ok) throw new Error("The demo could not do that (" + r.status + ").");
+      return;
+    }
+    const items = await queue();
+    const it = items.find((i) => i.case_id === step.case);
+    if (step.kind === "doc") {
+      const r = await fetch(`/cases/${step.case}/documents/review`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(step.decision) });
+      if (!r.ok) throw new Error("The system refused it (" + r.status + "): " + (await r.text()).slice(0, 200));
+      return;
+    }
+    const cp = it && it.checkpoints.find((c) => c.type === step.type && (!step.key || c.key === step.key));
+    if (!cp) throw new Error("That screen is not open any more. Try 'status'.");
+    const decision = JSON.parse(JSON.stringify(step.decision));
+    if (decision.approval_reason === "@proposed") decision.approval_reason = (cp.payload || {}).approval_reason || "Renewal approved as priced in Skyvine.";
+    const r = await fetch(`/cases/${step.case}/checkpoints/${encodeURIComponent(cp.id)}/resolve`, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision }) });
+    if (!r.ok) throw new Error("The system refused it (" + r.status + "): " + (await r.text()).slice(0, 200));
+  }
+
+  async function announce() {
+    const step = await current();
+    if (!step) {
+      const others = Object.keys(NAMES).filter((g) => g !== group).map((g) => NAMES[g]).join(", ");
+      say("ok", `${NAMES[group]} is finished and has left the queue. Other cases: ${others}. Type 'outbox' to see what a live system would have sent, or 'reset' to start again.`, "Done");
+      announced = null; renderChips(null); return;
+    }
+    if (announced !== step.id) {
+      say("sys", step.before, `${step.n}. ${step.title}`);
+      say("sys", "I will: " + step.does);
+      announced = step.id;
+    }
+    renderChips(step); await showCase(step);
+  }
+
+  function renderChips(step) {
+    chips.replaceChildren();
+    const add = (label, cmd, cls) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label;
+      if (cls) b.className = cls; b.addEventListener("click", () => handle(cmd)); chips.append(b); };
+    if (step) add("Run step " + step.n, "run", "go");
+    if (step) add("Run all", "auto");
+    for (const [g, name] of Object.entries(NAMES)) if (g !== group) add(name.split(" ")[0], g === "main" ? "northwind" : g);
+    add("Outbox", "outbox"); add("Reset", "reset");
+  }
+
+  async function showOutbox(title) {
+    const o = (await jget("/demo/outbox")).outbox;
+    say("sys", o.length ? o.map((x) => `To ${x.to}: ` + (x.action ? `${x.action} ${x.quote_id}` : `post to ${x.space}`)).join("\n")
+      : "Empty. Nothing has been sent anywhere; shadow-mode cases create and send nothing.", title || "What would have been sent");
+  }
+
+  async function run(step) {
+    const w = say("sys busy", "Entering the decision in the review screen…");
+    try {
+      await sleep(500); await execute(step); w.remove();
+      say("ok", step.then, "Done");
+      if (step.outbox) await showOutbox();
+      await sleep(900);
+    } catch (e) { w.remove(); say("sys", String(e.message || e), "Could not do that"); throw e; }
+  }
+
+  async function handle(raw) {
+    const text = (raw || "").trim(); if (!text || busy) return;
+    say("you", text); busy = true; chips.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    try {
+      const t = text.toLowerCase();
+      if (/^(run|next|go|yes|y|ok|okay|continue|do it|execute|proceed)\b/.test(t)) {
+        const step = await current();
+        if (!step) say("sys", "Nothing is waiting in this case. Type 'reset' to start again.");
+        else { await run(step); announced = null; }
+      } else if (/^(auto|all|play|run all)\b/.test(t)) {
+        for (let s = await current(); s; s = await current()) {
+          say("sys", s.before, `${s.n}. ${s.title}`); await showCase(s); await sleep(1500);
+          await run(s); announced = null;
+        }
+      } else if (/^(status|where|what now|state)/.test(t)) {
+        const step = await current(); announced = null;
+        if (!step) say("sys", "Nothing waiting here."); else say("sys", `Waiting on step ${step.n}: ${step.title}. Type 'run' and I will do it.`);
+      } else if (/^(explain|why|what|help|\?)/.test(t)) {
+        announced = null; say("sys", "Commands: run (do the current step), auto (do all remaining Northwind steps), status, explain, outbox, reset, and the case names northwind, contoso, adventure, fabrikam.");
+      } else if (/^(outbox|sent|what was sent)/.test(t)) {
+        await showOutbox();
+      } else if (/^reset|^restart/.test(t)) {
+        await fetch("/demo/reset"); log.replaceChildren(); announced = null; group = "main";
+        say("sys", "Demo reset to the start. Northwind Traders is back at the first screen.");
+      } else if (/^(northwind|main)/.test(t)) { group = "main"; announced = null;
+      } else if (/^contoso/.test(t)) { group = "contoso"; announced = null;
+      } else if (/^adventure/.test(t)) { group = "adventure"; announced = null;
+      } else if (/^fabrikam/.test(t)) { group = "fabrikam"; announced = null;
+      } else say("sys", "I did not catch that. Type 'help' for the commands, or 'run' to do the current step.");
+      await announce();
+    } catch (e) { /* already shown */ }
+    busy = false; chips.querySelectorAll("button").forEach((b) => (b.disabled = false));
+  }
+
+  // ---- panel ----
+  function setMin(m) { root.classList.toggle("min", m); document.body.classList.toggle("dchat-open", !m);
+    $("dchat-min").textContent = m ? "+" : "−"; $("dchat-min").setAttribute("aria-label", m ? "Open chat" : "Minimise chat");
+    try { sessionStorage.setItem("dchatMin", m ? "1" : "0"); } catch (_) {} }
+  $("dchat-min").addEventListener("click", () => setMin(!root.classList.contains("min")));
+  $("dchat-form").addEventListener("submit", (e) => { e.preventDefault(); const i = $("dchat-in"); const v = i.value; i.value = ""; handle(v); });
+
+  (async function init() {
+    let min = false; try { min = sessionStorage.getItem("dchatMin") === "1"; } catch (_) {}
+    setMin(min);
+    try { STEPS = (await jget("/demo/steps")).steps; } catch (e) { say("sys", "Could not load the demo script: " + e.message); return; }
+    say("sys", "Hi. I will walk the Northwind Traders renewal through its review screens. The screens are on the left; I fill each one in and you watch the next appear. Type 'run' (or press the button) for each step, or 'auto' to run them all.");
+    await announce();
+  })();
+})();
+</script>
