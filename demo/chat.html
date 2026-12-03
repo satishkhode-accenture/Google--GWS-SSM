@@ -9,7 +9,7 @@
       --c-sys:#1e2733; --c-you:#1d2a47; --c-ok:#5fd08f; }
   }
   #dchat .box { background: var(--c-bg); border: 1px solid var(--c-line); border-radius: 14px; overflow: hidden;
-    box-shadow: 0 10px 30px rgba(0,0,0,.22); display: flex; flex-direction: column; height: min(450px, 62vh); }
+    box-shadow: 0 10px 30px rgba(0,0,0,.22); display: flex; flex-direction: column; height: min(430px, 60vh); }
   #dchat.min .box { height: auto; }
   #dchat.min .log, #dchat.min .chips, #dchat.min form { display: none; }
   #dchat .top { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: var(--c-accent); color: var(--c-accent-ink); }
@@ -35,7 +35,6 @@
     background: var(--c-bg); color: var(--c-ink); }
   #dchat form button { border-radius: 8px; background: var(--c-accent); color: var(--c-accent-ink); border-color: var(--c-accent); font-weight: 600; }
   #dchat button:focus-visible, #dchat input:focus-visible { outline: 3px solid var(--c-accent); outline-offset: 1px; }
-  body.dchat-open { padding-bottom: 470px; }
 </style>
 <div id="dchat" role="complementary" aria-label="Demo assistant">
   <div class="box">
@@ -184,7 +183,7 @@
   }
 
   // ---- panel ----
-  function setMin(m) { root.classList.toggle("min", m); document.body.classList.toggle("dchat-open", !m);
+  function setMin(m) { root.classList.toggle("min", m);
     $("dchat-min").textContent = m ? "+" : "−"; $("dchat-min").setAttribute("aria-label", m ? "Open chat" : "Minimise chat");
     try { sessionStorage.setItem("dchatMin", m ? "1" : "0"); } catch (_) {} }
   $("dchat-min").addEventListener("click", () => setMin(!root.classList.contains("min")));
